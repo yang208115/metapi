@@ -8,7 +8,7 @@
 
 <p>
   <a href="https://github.com/yang208115/metapi"><img alt="GitHub" src="https://img.shields.io/badge/GitHub-yang208115%2Fmetapi-181717?logo=github"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-brightgreen"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg"></a>
   <img alt="Node.js" src="https://img.shields.io/badge/Node.js-22%2B-339933?logo=node.js">
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-6.x-3178C6?logo=typescript">
 </p>
@@ -186,7 +186,7 @@ git diff --check
 
 ## 许可证与致谢
 
-本项目遵循 [MIT License](LICENSE)。感谢 [cita-777/metapi](https://github.com/cita-777/metapi) 原项目及其贡献者提供的基础实现。
+本项目遵循 [MITNC-1.0 协议](LICENSE)（MIT + NO CLAUDE License）。感谢 [cita-777/metapi](https://github.com/cita-777/metapi) 原项目及其贡献者提供的基础实现。
 
 ### 本重构版贡献者
 

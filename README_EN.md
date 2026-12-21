@@ -8,7 +8,7 @@ Aggregate OpenAI-, Claude-, and Gemini-compatible upstreams behind one endpoint 
 
 <p>
   <a href="https://github.com/yang208115/metapi"><img alt="GitHub" src="https://img.shields.io/badge/GitHub-yang208115%2Fmetapi-181717?logo=github"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-brightgreen"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg"></a>
   <img alt="Node.js" src="https://img.shields.io/badge/Node.js-22%2B-339933?logo=node.js">
 </p>
 
@@ -138,7 +138,7 @@ Schema changes must update the Drizzle schema, SQLite migration history, and che
 
 ## License and attribution
 
-Licensed under the [MIT License](LICENSE). Thanks to [cita-777/metapi](https://github.com/cita-777/metapi) and its contributors for the original implementation.
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Thanks to [cita-777/metapi](https://github.com/cita-777/metapi) and its contributors for the original implementation.
 
 ### Refactor contributors
 
