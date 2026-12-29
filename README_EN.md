@@ -90,6 +90,23 @@ Open `http://localhost:4000` and sign in with `AUTH_TOKEN`.
 > [!WARNING]
 > Generate separate secrets for `AUTH_TOKEN`, `PROXY_TOKEN`, and `ACCOUNT_CREDENTIAL_SECRET`. Never commit `.env`.
 
+## Reverse proxies and database TLS
+
+- The server ignores forwarded IP addresses by default. Set `TRUSTED_PROXIES` to the comma-separated IPs or CIDRs of your actual proxies. The server walks `X-Forwarded-For` from right to left until it reaches the first untrusted address. Keep only administrator client addresses in `ADMIN_IP_ALLOWLIST`.
+- Each server limits invalid admin and proxy tokens separately to 60 and 120 attempts per client per minute. HTTP and WebSocket proxy requests share one counter.
+- With `DB_SSL=true`, MySQL and PostgreSQL connections verify the certificate chain and server identity. Use a host covered by the certificate. A PEM bundle in `DB_SSL_CA_PATH` replaces the default trust roots for the database. Mount it read-only and use the container path. SQLite is unaffected.
+- Compose now reads these variables along with `DB_TYPE` and `DB_URL`. Check the target database and proxy settings before upgrading. Restart after changing settings or certificates.
+
+## Database upgrades and optional proxy settings
+
+**Back up before upgrading.** On first startup, MySQL and PostgreSQL widen 12 usage and cumulative latency columns to `BIGINT`. Schedule a maintenance window for large tables, which may be locked or rewritten. SQLite keeps its 64-bit `INTEGER` storage. Application values must fit the JavaScript safe integer range. Pause writes before migrating between databases. Changes after the snapshot are not replicated.
+
+All three options default to `false`. Set the ones you need to `true` and restart the service.
+
+- `PROXY_API_KEY_STICKY_ENABLED` reuses API key channels for Chat, Responses and Messages requests with a session ID. Bindings are scoped by downstream key, client, path, model and session. They expire after 30 minutes by default and require `PROXY_STICKY_SESSION_ENABLED`. Failover remains available. Long sessions can concentrate load.
+- `PROXY_REQUEST_DECOMPRESSION` decodes JSON POST requests after proxy authentication. It supports up to four layers of gzip, deflate, br or zstd. The request size limit (20 MiB by default) applies to the compressed input and each decoded layer.
+- `PROXY_PREFER_SAME_PROTOCOL` tries matching endpoints first on non-OAuth OpenAI sites, subject to model capabilities and runtime preferences. Cross-protocol fallback, model mapping, request rules, billing and channel weights remain in effect. This does not enable byte-for-byte forwarding.
+
 ## Client configuration
 
 Most OpenAI-compatible clients only need:

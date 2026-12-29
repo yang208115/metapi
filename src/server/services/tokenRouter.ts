@@ -8,7 +8,13 @@ import {
 } from '../config.js';
 import { getCachedModelRoutingReferenceCost, refreshModelPricingCatalog } from './modelPricingService.js';
 import { proxyChannelCoordinator, type ProxyChannelLoadSnapshot } from './proxyChannelCoordinator.js';
-import { RETRYABLE_TIMEOUT_PATTERNS } from './proxyRetryPolicy.js';
+import {
+  MODEL_UNSUPPORTED_PATTERNS,
+  NON_RETRYABLE_REQUEST_PATTERNS,
+  matchesAnyFailurePattern as matchesAnyPattern,
+  PROTOCOL_ENDPOINT_FAILURE_PATTERNS,
+  RETRYABLE_TIMEOUT_PATTERNS,
+} from '../proxy-core/orchestration/failureVocabulary.js';
 import {
   normalizeRouteRoutingStrategy,
   type RouteRoutingStrategy,
@@ -124,45 +130,6 @@ const SITE_RUNTIME_HEALTH_PERSIST_STALE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SITE_RUNTIME_HEALTH_PERSIST_IDLE_TTL_MS = 12 * 60 * 60 * 1000;
 const SITE_RUNTIME_HEALTH_PERSIST_MIN_PENALTY = 0.02;
 
-const SITE_PROTOCOL_FAILURE_PATTERNS: RegExp[] = [
-  /unsupported\s+legacy\s+protocol/i,
-  /please\s+use\s+\/v1\/responses/i,
-  /please\s+use\s+\/v1\/messages/i,
-  /please\s+use\s+\/v1\/chat\/completions/i,
-  /does\s+not\s+allow\s+\/v1\/[a-z0-9/_:-]+\s+dispatch/i,
-  /unsupported\s+endpoint/i,
-  /unsupported\s+path/i,
-  /unknown\s+endpoint/i,
-  /unrecognized\s+request\s+url/i,
-  /no\s+route\s+matched/i,
-];
-
-const SITE_MODEL_FAILURE_PATTERNS: RegExp[] = [
-  /unsupported\s+model/i,
-  /model\s+not\s+supported/i,
-  /does\s+not\s+support(?:\s+the)?\s+model/i,
-  /no\s+such\s+model/i,
-  /unknown\s+model/i,
-  /unknown\s+provider\s+for\s+model/i,
-  /invalid\s+model/i,
-  /model.*does\s+not\s+exist/i,
-  /当前\s*api\s*不支持所选模型/i,
-  /不支持所选模型/i,
-];
-
-const SITE_VALIDATION_FAILURE_PATTERNS: RegExp[] = [
-  /invalid\s+request\s+body/i,
-  /validation/i,
-  /missing\s+required/i,
-  /required\s+parameter/i,
-  /unknown\s+parameter/i,
-  /unrecognized\s+(field|key|parameter)/i,
-  /malformed/i,
-  /invalid\s+json/i,
-  /cannot\s+parse/i,
-  /unsupported\s+media\s+type/i,
-];
-
 const SITE_TRANSIENT_FAILURE_PATTERNS: RegExp[] = [
   /bad\s+gateway/i,
   /gateway\s+time-?out/i,
@@ -252,6 +219,7 @@ let siteRuntimeHealthLoaded = false;
 let siteRuntimeHealthLoadPromise: Promise<void> | null = null;
 let siteRuntimeHealthSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let siteRuntimeHealthPersistInFlight: Promise<void> | null = null;
+let siteRuntimeHealthPersistPending = false;
 
 const STABLE_FIRST_PRIMARY_SUCCESS_RATE_RATIO = 0.92;
 const STABLE_FIRST_TRUSTED_RECENT_CONFIDENCE = 0.5;
@@ -352,12 +320,6 @@ function resolveSiteRuntimeBreakerMs(level: number): number {
   return SITE_RUNTIME_BREAKER_LEVELS_MS[normalizedLevel] ?? 0;
 }
 
-function matchesAnyPattern(patterns: RegExp[], input?: string | null): boolean {
-  const text = (input || '').trim();
-  if (!text) return false;
-  return patterns.some((pattern) => pattern.test(text));
-}
-
 function isUsageLimitRateLimitFailure(context: SiteRuntimeFailureContext = {}): boolean {
   const status = typeof context.status === 'number' ? context.status : 0;
   if (status !== 429) return false;
@@ -365,15 +327,15 @@ function isUsageLimitRateLimitFailure(context: SiteRuntimeFailureContext = {}): 
 }
 
 function isModelScopedRuntimeFailure(context: SiteRuntimeFailureContext = {}): boolean {
-  return matchesAnyPattern(SITE_MODEL_FAILURE_PATTERNS, context.errorText);
+  return matchesAnyPattern(MODEL_UNSUPPORTED_PATTERNS, context.errorText);
 }
 
 function isProtocolRuntimeFailure(context: SiteRuntimeFailureContext = {}): boolean {
-  return matchesAnyPattern(SITE_PROTOCOL_FAILURE_PATTERNS, context.errorText);
+  return matchesAnyPattern(PROTOCOL_ENDPOINT_FAILURE_PATTERNS, context.errorText);
 }
 
 function isValidationRuntimeFailure(context: SiteRuntimeFailureContext = {}): boolean {
-  return matchesAnyPattern(SITE_VALIDATION_FAILURE_PATTERNS, context.errorText);
+  return matchesAnyPattern(NON_RETRYABLE_REQUEST_PATTERNS, context.errorText);
 }
 
 function clampNumber(value: number, min: number, max: number): number {
@@ -802,23 +764,34 @@ function buildSiteRuntimeHealthPersistencePayload(nowMs = Date.now()): SiteRunti
 }
 
 async function persistSiteRuntimeHealthState(): Promise<void> {
-  if (siteRuntimeHealthPersistInFlight) {
-    await siteRuntimeHealthPersistInFlight;
-    return;
+  const inFlight = siteRuntimeHealthPersistInFlight;
+  if (inFlight) {
+    if (!siteRuntimeHealthPersistPending) return inFlight;
+    // 前一次写入的错误由它的调用方接收，排队的变更仍需落库。
+    return inFlight.then(persistSiteRuntimeHealthState, persistSiteRuntimeHealthState);
   }
-  const persistTask = (async () => {
-    const payload = buildSiteRuntimeHealthPersistencePayload();
-    await upsertSetting(SITE_RUNTIME_HEALTH_SETTING_KEY, payload);
-  })();
-  siteRuntimeHealthPersistInFlight = persistTask.finally(() => {
+  if (!siteRuntimeHealthPersistPending) return;
+
+  const payload = buildSiteRuntimeHealthPersistencePayload();
+  const persistTask = upsertSetting(SITE_RUNTIME_HEALTH_SETTING_KEY, payload);
+  siteRuntimeHealthPersistPending = false;
+  siteRuntimeHealthPersistInFlight = persistTask;
+  try {
+    await persistTask;
+  } catch (error) {
+    if (siteRuntimeHealthPersistInFlight === persistTask) {
+      siteRuntimeHealthPersistPending = true;
+    }
+    throw error;
+  } finally {
     if (siteRuntimeHealthPersistInFlight === persistTask) {
       siteRuntimeHealthPersistInFlight = null;
     }
-  });
-  await siteRuntimeHealthPersistInFlight;
+  }
 }
 
 function scheduleSiteRuntimeHealthPersistence(): void {
+  siteRuntimeHealthPersistPending = true;
   if (siteRuntimeHealthSaveTimer) return;
   siteRuntimeHealthSaveTimer = setTimeout(() => {
     siteRuntimeHealthSaveTimer = null;
@@ -920,18 +893,15 @@ export function resetSiteRuntimeHealthState(): void {
     siteRuntimeHealthSaveTimer = null;
   }
   siteRuntimeHealthPersistInFlight = null;
+  siteRuntimeHealthPersistPending = false;
 }
 
-export async function flushSiteRuntimeHealthPersistence(): Promise<void> {
+export function flushSiteRuntimeHealthPersistence(): Promise<void> {
   if (siteRuntimeHealthSaveTimer) {
     clearTimeout(siteRuntimeHealthSaveTimer);
     siteRuntimeHealthSaveTimer = null;
-    await persistSiteRuntimeHealthState();
-    return;
   }
-  if (siteRuntimeHealthPersistInFlight) {
-    await siteRuntimeHealthPersistInFlight;
-  }
+  return persistSiteRuntimeHealthState();
 }
 
 function clearRuntimeHealthStatesForChannels(rows: Array<{
@@ -2636,7 +2606,8 @@ export class TokenRouter {
     }).where(inArray(schema.routeChannels.id, normalizedChannelIds)).run();
 
     if (clearRuntimeHealthStatesForChannels(runtimeHealthRows)) {
-      await persistSiteRuntimeHealthState();
+      siteRuntimeHealthPersistPending = true;
+      await flushSiteRuntimeHealthPersistence();
     }
 
     invalidateTokenRouterCache();

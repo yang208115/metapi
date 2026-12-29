@@ -155,6 +155,7 @@ export function buildUpstreamUrl(siteUrl: string, requestPath: string): string {
     for (const [key, value] of new URLSearchParams(requestQuery)) {
       mergedQuery.set(key, value);
     }
+    if (nativeGeminiPath) mergedQuery.delete('key');
     const query = mergedQuery.toString();
     return `${formatUrlOrigin(parsed)}${joinedPath}${query ? `?${query}` : ''}${requestHash || parsed.hash}`;
   } catch {

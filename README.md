@@ -126,7 +126,24 @@ docker compose --env-file .env -f docker/docker-compose.yml up -d --build
 | `DATA_DIR` | SQLite、缓存和本地数据目录，默认 `./data` |
 | `TZ` | 时区，默认 `Asia/Shanghai` |
 
+### 反向代理与数据库 TLS
+
+- 默认只使用直连地址。反向代理部署请将实际代理 IP 或 CIDR 填入 `TRUSTED_PROXIES`，多项用逗号分隔。服务从右向左读取 `X-Forwarded-For`，遇到首个非可信地址即停止。`ADMIN_IP_ALLOWLIST` 只填管理员的客户端地址，升级前检查配置以免无法登录。
+- 管理端与代理分别按来源限制无效令牌，每分钟上限为 60 和 120 次。代理 HTTP 与 WebSocket 共用窗口，超限返回 429。多实例分别计数。
+- MySQL、PostgreSQL 开启 `DB_SSL=true` 时会核验证书链和服务器身份。连接地址应与证书匹配。私有 CA 可通过 `DB_SSL_CA_PATH` 指定 PEM 文件，此文件会替代默认信任根。容器中请只读挂载，并填写容器内路径。SQLite 不受影响。
+- Compose 会读取上述变量及 `DB_TYPE`、`DB_URL`。升级前确认环境文件指向预期数据库。换证或调整代理配置后重启服务。
+
 MySQL、PostgreSQL、OAuth、通知与代理参数以 `.env.example`、`src/server/config.ts` 和运行时错误提示为准。
+
+### 数据库升级与可选代理功能
+
+**升级前请备份。** 首次启动会将 MySQL、PostgreSQL 的 12 个用量和累计耗时字段扩为 `BIGINT`，大表可能锁表或重写，建议安排维护窗口。SQLite 沿用 64 位 `INTEGER`。应用端仍以 JavaScript 安全整数为上限。跨库迁移前请暂停写入，快照之后的新请求不会自动同步。
+
+以下开关默认关闭。按需设为 `true` 后重启服务。
+
+- `PROXY_API_KEY_STICKY_ENABLED` 让带会话标识的 Chat、Responses 和 Messages 请求复用 API Key 通道。绑定按下游密钥、客户端、路径、模型和会话隔离，默认有效 30 分钟，受 `PROXY_STICKY_SESSION_ENABLED` 总开关控制。失败仍可切换通道，长会话可能导致负载集中。
+- `PROXY_REQUEST_DECOMPRESSION` 在鉴权后解压代理的 JSON POST 请求，支持 gzip、deflate、br 和 zstd。最多 4 层，压缩输入和每层输出分别受请求体大小限制，默认 20 MiB。
+- `PROXY_PREFER_SAME_PROTOCOL` 调整非 OAuth 的 OpenAI 站点内端点顺序，优先尝试与客户端相同的协议。仍遵守模型能力和运行时偏好，保留跨协议回退、模型映射、请求规则和用量结算。该选项不改变通道权重，也不逐字节透传。
 
 ## 客户端接入
 

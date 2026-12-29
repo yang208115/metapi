@@ -1,11 +1,13 @@
+import { observeUpstreamDispatch } from '../requestTelemetry.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { TextDecoder } from 'node:util';
+import { getRequestClientIp } from '../../middleware/clientIp.js';
+import { getProxyAuthContext } from '../../middleware/auth.js';
 import { fetch } from 'undici';
 import { and, eq } from 'drizzle-orm';
+import { applyPayloadRules } from '../../services/payloadRules.js';
 import { config } from '../../config.js';
 import { db, schema } from '../../db/index.js';
-import { formatUtcSqlDateTime } from '../../services/localTimeService.js';
-import { parseProxyUsage } from '../../services/proxyUsageParser.js';
+import { captureGeminiUsage, hasProxyUsagePayload, mergeProxyUsage, parseProxyUsage } from '../../services/proxyUsageParser.js';
 import { isModelAllowedByPolicyOrAllowedRoutes } from '../../services/downstreamApiKeyService.js';
 import { tokenRouter } from '../../services/tokenRouter.js';
 import { buildOauthProviderHeaders } from '../../services/oauth/service.js';
@@ -13,9 +15,8 @@ import { getOauthInfoFromAccount } from '../../services/oauth/oauthAccount.js';
 import { refreshOauthAccessTokenSingleflight } from '../../services/oauth/refreshSingleflight.js';
 import { resolveChannelProxyUrl, withSiteRecordProxyRequestInit } from '../../services/siteProxy.js';
 import * as routeRefreshWorkflow from '../../services/routeRefreshWorkflow.js';
-import { getDownstreamRoutingPolicy } from '../../routes/proxy/downstreamPolicy.js';
+import { getDownstreamRoutingPolicy, recordDownstreamCostUsage } from '../../routes/proxy/downstreamPolicy.js';
 import { executeEndpointFlow, type BuiltEndpointRequest } from '../orchestration/endpointFlow.js';
-import { composeProxyLogMessage } from '../../services/proxyLogMessage.js';
 import {
   buildUpstreamEndpointRequest,
   resolveUpstreamEndpointCandidates,
@@ -32,18 +33,15 @@ import { createChatEndpointStrategy } from '../../transformers/shared/chatEndpoi
 import { normalizeUpstreamFinalResponse } from '../../transformers/shared/normalized.js';
 import { resolveAntigravityProviderAction } from '../providers/antigravityRuntime.js';
 import {
-  createGeminiCliStreamReader,
-  unwrapGeminiCliPayload,
   wrapGeminiCliRequest,
 } from '../../transformers/gemini/generate-content/cliBridge.js';
 import { dispatchRuntimeRequest } from '../../services/runtimeDispatch.js';
-import { detectDownstreamClientContext, type DownstreamClientContext } from '../downstreamClientContext.js';
-import { insertProxyLog } from '../../services/proxyLogStore.js';
+import { detectDownstreamClientContext } from '../downstreamClientContext.js';
 import { summarizeConversationFileInputsInOpenAiBody } from '../capabilities/conversationFileCapabilities.js';
-import { getRuntimeResponseReader, readRuntimeResponseText } from '../executors/types.js';
+import { readRuntimeResponseText } from '../executors/types.js';
 import { fetchWithObservedFirstByte, getObservedResponseMeta } from '../firstByteTimeout.js';
 import { getProxyMaxChannelRetries } from '../../services/proxyChannelRetry.js';
-import { shouldAbortSameSiteEndpointFallback } from '../../services/proxyRetryPolicy.js';
+import { shouldAbortSameSiteEndpointFallback, shouldRetryProxyRequest } from '../../services/proxyRetryPolicy.js';
 import {
   buildSurfaceProxyDebugResponseHeaders,
   captureSurfaceProxyDebugSuccessResponseBody,
@@ -58,6 +56,10 @@ import {
 } from '../../services/proxyDebugTraceRuntime.js';
 import {
   getSurfaceRequestFailure,
+  getSurfaceStreamReader,
+  wasStreamCancelled,
+  recordSurfaceSuccess,
+  writeSurfaceProxyLog,
   runWithSurfaceSiteConcurrency,
 } from './sharedSurface.js';
 import {
@@ -80,12 +82,6 @@ const GEMINI_CLI_STATIC_MODELS = [
   { name: 'models/gemini-3-flash-preview', displayName: 'Gemini 3 Flash Preview' },
   { name: 'models/gemini-3.1-flash-lite-preview', displayName: 'Gemini 3.1 Flash Lite Preview' },
 ];
-const EMPTY_PROXY_USAGE = {
-  promptTokens: 0,
-  completionTokens: 0,
-  totalTokens: 0,
-};
-
 function isGeminiCliPlatform(platform: unknown): boolean {
   return String(platform || '').trim().toLowerCase() === 'gemini-cli';
 }
@@ -244,75 +240,6 @@ async function readRouteAwareGeminiModels(request: FastifyRequest): Promise<Arra
   return allowed;
 }
 
-async function logProxy(
-  selected: any,
-  modelRequested: string,
-  status: string,
-  httpStatus: number,
-  latencyMs: number,
-  errorMessage: string | null,
-  retryCount: number,
-  downstreamPath: string,
-  upstreamPath: string | null,
-  clientContext: DownstreamClientContext | null = null,
-  promptTokens = 0,
-  completionTokens = 0,
-  totalTokens = 0,
-  isStream = false,
-  firstByteLatencyMs: number | null = null,
-) {
-  try {
-    const createdAt = formatUtcSqlDateTime(new Date());
-    const normalizedErrorMessage = composeProxyLogMessage({
-      clientKind: clientContext?.clientKind && clientContext.clientKind !== 'generic'
-        ? clientContext.clientKind
-        : null,
-      sessionId: clientContext?.sessionId || null,
-      traceHint: clientContext?.traceHint || null,
-      downstreamPath,
-      upstreamPath,
-      errorMessage,
-    });
-    await insertProxyLog({
-      routeId: selected.channel.routeId,
-      channelId: selected.channel.id,
-      accountId: selected.account.id,
-      modelRequested,
-      modelActual: selected.actualModel || modelRequested,
-      status,
-      httpStatus,
-      isStream,
-      firstByteLatencyMs,
-      latencyMs,
-      promptTokens,
-      completionTokens,
-      totalTokens,
-      estimatedCost: 0,
-      clientFamily: clientContext?.clientKind || null,
-      clientAppId: clientContext?.clientAppId || null,
-      clientAppName: clientContext?.clientAppName || null,
-      clientConfidence: clientContext?.clientConfidence || null,
-      errorMessage: normalizedErrorMessage,
-      retryCount,
-      createdAt,
-    });
-  } catch (error) {
-    console.warn('[proxy/gemini] failed to write proxy log', error);
-  }
-}
-
-async function recordGeminiChannelSuccessBestEffort(
-  channelId: number,
-  latencyMs: number,
-  modelName: string,
-): Promise<void> {
-  try {
-    await tokenRouter.recordSuccess?.(channelId, latencyMs, 0, modelName);
-  } catch (error) {
-    console.warn('[proxy/gemini] failed to record channel success', error);
-  }
-}
-
 export async function geminiProxyRoute(app: FastifyInstance) {
   const listModels = async (request: FastifyRequest, reply: FastifyReply) => {
     const apiVersion = geminiGenerateContentTransformer.resolveProxyApiVersion(
@@ -355,7 +282,7 @@ export async function geminiProxyRoute(app: FastifyInstance) {
     const excludeChannelIds: number[] = [];
     const forcedChannelId = getTesterForcedChannelId({
       headers: request.headers as Record<string, unknown>,
-      clientIp: request.ip,
+      clientIp: getRequestClientIp(request),
     });
     let retryCount = 0;
     let lastStatus = 503;
@@ -422,8 +349,12 @@ export async function geminiProxyRoute(app: FastifyInstance) {
         const upstreamPath = `/${apiVersion}/models`;
         // 模型列表也受站点并发上限约束，读取完响应后才释放租约。
         const upstream = await runWithSurfaceSiteConcurrency(selected.site, async (siteBaseUrl) => {
-          targetUrl = geminiGenerateContentTransformer.resolveModelsUrl(siteBaseUrl, apiVersion, selected.tokenValue);
-          return fetch(targetUrl, { method: 'GET' });
+          targetUrl = geminiGenerateContentTransformer.resolveModelsUrl(siteBaseUrl, apiVersion);
+          return fetch(targetUrl, {
+            method: 'GET',
+            headers: { 'x-goog-api-key': selected.tokenValue },
+            redirect: 'error',
+          });
         });
         const text = await readRuntimeResponseText(upstream);
         await safeInsertSurfaceProxyDebugAttempt(debugTrace, {
@@ -538,7 +469,7 @@ export async function geminiProxyRoute(app: FastifyInstance) {
     const policy = getDownstreamRoutingPolicy(request);
     const forcedChannelId = getTesterForcedChannelId({
       headers: request.headers as Record<string, unknown>,
-      clientIp: request.ip,
+      clientIp: getRequestClientIp(request),
     });
     const downstreamPath = resolveDownstreamPath(request);
     const clientContext = detectDownstreamClientContext({
@@ -616,17 +547,73 @@ export async function geminiProxyRoute(app: FastifyInstance) {
       });
 
       const actualModel = selected.actualModel || requestedModel;
-      const normalizedBody = geminiGenerateContentTransformer.inbound.normalizeRequest(
-        isGeminiCliDownstream ? omitGeminiCliModelField(request.body) : (request.body || {}),
-        actualModel,
-      );
       let oauth = getOauthInfoFromAccount(selected.account);
       const isGeminiCli = isGeminiCliPlatform(selected.site.platform);
       const isInternalGemini = isInternalGeminiPlatform(selected.site.platform);
       const isDirectGeminiFamily = isDirectGeminiFamilyPlatform(selected.site.platform);
+      const body = isGeminiCliDownstream ? omitGeminiCliModelField(request.body) : request.body;
+      const inbound = geminiGenerateContentTransformer.inbound;
+      const constraintError = !isCountTokensAction && inbound.validateOutputFormat(body, isDirectGeminiFamily);
+      if (constraintError) {
+        await finalizeDebugFailure(constraintError.statusCode, constraintError.payload, null);
+        return reply.code(constraintError.statusCode).send(constraintError.payload);
+      }
+      const normalizedBody = isCountTokensAction
+        ? inbound.normalizeCountTokensRequest(body, actualModel, isInternalGemini)
+        : inbound.normalizeRequest(body, actualModel, isDirectGeminiFamily ? 'gemini' : 'compatible');
+      if (isDirectGeminiFamily && !isCountTokensAction && normalizedBody.model !== undefined) {
+        normalizedBody.model = inbound.countTokensModelName(normalizedBody.model, actualModel);
+      }
       const startTime = Date.now();
       const firstByteTimeoutMs = Math.max(0, Math.trunc((config.proxyFirstByteTimeoutSec || 0) * 1000));
       let upstreamPath = '';
+
+      const stream = geminiGenerateContentTransformer.stream;
+      let parsedUsage = parseProxyUsage(null);
+      let upstreamUsagePresent = false;
+      let streamStarted = false;
+      let firstByteLatencyMs: number | null = null;
+      const writeStream = (line: string) => {
+        if (reply.raw.destroyed) return;
+        if (!streamStarted) {
+          streamStarted = true;
+          reply.hijack();
+          reply.raw.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+          reply.raw.setHeader('Cache-Control', 'no-cache, no-transform');
+        }
+        reply.raw.write(line);
+      };
+      const logFailure = (message: string) => writeSurfaceProxyLog({
+        warningScope: 'gemini', selected, modelRequested: requestedModel, status: 'failed',
+        httpStatus: lastStatus, latencyMs: Date.now() - startTime, errorMessage: message,
+        retryCount, downstreamPath, upstreamPath: upstreamPath || null, clientContext,
+        downstreamApiKeyId: getProxyAuthContext(request)?.keyId, isStream: isStreamAction,
+        firstByteLatencyMs, promptTokens: parsedUsage.promptTokens,
+        completionTokens: parsedUsage.completionTokens, totalTokens: parsedUsage.totalTokens,
+      });
+      const settleSuccess = async () => {
+        if (streamStarted) reply.raw.end();
+        if (isCountTokensAction) {
+          await writeSurfaceProxyLog({
+            warningScope: 'gemini', selected, modelRequested: requestedModel, status: 'success',
+            httpStatus: 200, latencyMs: Date.now() - startTime, errorMessage: null,
+            retryCount, downstreamPath, upstreamPath, clientContext, firstByteLatencyMs,
+            downstreamApiKeyId: getProxyAuthContext(request)?.keyId,
+          });
+          return;
+        }
+        await recordSurfaceSuccess({
+          selected, requestedModel, modelName: actualModel, parsedUsage, upstreamUsagePresent,
+          requestStartedAtMs: startTime, latencyMs: Date.now() - startTime, retryCount,
+          isStream: isStreamAction, firstByteLatencyMs, upstreamPath,
+          logSuccess: (args) => writeSurfaceProxyLog({
+            ...args, warningScope: 'gemini', downstreamPath, clientContext,
+            downstreamApiKeyId: getProxyAuthContext(request)?.keyId,
+          }),
+          recordDownstreamCost: (cost) => recordDownstreamCostUsage(request, cost),
+          bestEffortMetrics: { errorLabel: '[proxy/gemini] failed to record success metrics' },
+        });
+      };
 
       try {
         if (isDirectGeminiFamily) {
@@ -682,6 +669,10 @@ export async function geminiProxyRoute(app: FastifyInstance) {
           const query = new URLSearchParams(request.query as Record<string, string>).toString();
           const channelProxyUrl = resolveChannelProxyUrl(selected.site, selected.account.extraConfig);
           const buildDirectDispatchState = (siteApiBaseUrl = selected.site.url) => {
+            const configuredBody = isCountTokensAction ? normalizedBody : applyPayloadRules({
+              rules: config.payloadRules, payload: normalizedBody, modelName: actualModel,
+              requestedModel, protocol: selected.site.platform,
+            });
             const requestBody = isInternalGemini
               ? (
                 isCountTokensAction
@@ -689,11 +680,11 @@ export async function geminiProxyRoute(app: FastifyInstance) {
                   : wrapGeminiCliRequest({
                     modelName: actualModel,
                     projectId: oauth?.projectId || '',
-                    request: normalizedBody as Record<string, unknown>,
+                    request: configuredBody,
                   })
               )
-              : normalizedBody;
-            const requestHeaders = isInternalGemini
+              : configuredBody;
+            const requestHeaders: Record<string, string> = isInternalGemini
               ? {
                 'Content-Type': 'application/json',
                 ...(internalGeminiAction === 'streamGenerateContent' ? { Accept: 'text/event-stream' } : {}),
@@ -705,6 +696,7 @@ export async function geminiProxyRoute(app: FastifyInstance) {
               }
               : {
                 'Content-Type': 'application/json',
+                'x-goog-api-key': selected.tokenValue,
               };
             const targetUrl = isInternalGemini
               ? `${siteApiBaseUrl}${upstreamPath}`
@@ -712,7 +704,6 @@ export async function geminiProxyRoute(app: FastifyInstance) {
                 siteApiBaseUrl,
                 apiVersion,
                 actualModelAction,
-                selected.tokenValue,
                 query,
               );
             const runtimeExecutor = isInternalGemini
@@ -749,12 +740,13 @@ export async function geminiProxyRoute(app: FastifyInstance) {
                       body: JSON.stringify(requestForFetch.body),
                     }, channelProxyUrl),
                   })
-                  : fetch(targetUrl, {
+                  : observeUpstreamDispatch(upstreamPath, (combinedSignal) => fetch(targetUrl, {
                     method: 'POST',
+                    redirect: 'error',
                     headers: requestHeaders,
                     body: JSON.stringify(requestBody),
-                    signal,
-                  })
+                    signal: combinedSignal,
+                  }), signal)
               ),
             };
           };
@@ -793,8 +785,8 @@ export async function geminiProxyRoute(app: FastifyInstance) {
             }
             return response;
           });
-          let firstByteLatencyMs = getObservedResponseMeta(upstream)?.firstByteLatencyMs ?? null;
-          let contentType = upstream.headers.get('content-type') || 'application/json';
+          firstByteLatencyMs = getObservedResponseMeta(upstream)?.firstByteLatencyMs ?? null;
+          const contentType = upstream.headers.get('content-type') || 'application/json';
           if (!upstream.ok) {
             lastStatus = upstream.status;
             lastContentType = contentType;
@@ -820,24 +812,8 @@ export async function geminiProxyRoute(app: FastifyInstance) {
               status: upstream.status,
               errorText: lastText,
             });
-            await logProxy(
-              selected,
-              requestedModel,
-              'failed',
-              lastStatus,
-              Date.now() - startTime,
-              lastText,
-              retryCount,
-              downstreamPath,
-              upstreamPath,
-              clientContext,
-              0,
-              0,
-              0,
-              isStreamAction,
-              firstByteLatencyMs,
-            );
-            if (canRetryChannelSelection(retryCount, forcedChannelId)) {
+            await logFailure(lastText);
+            if (shouldRetryProxyRequest(lastStatus, lastText) && canRetryChannelSelection(retryCount, forcedChannelId)) {
               retryCount += 1;
               continue;
             }
@@ -851,316 +827,60 @@ export async function geminiProxyRoute(app: FastifyInstance) {
             }
           }
 
-          if (geminiGenerateContentTransformer.stream.isSseContentType(contentType)) {
-            const upstreamReader = getRuntimeResponseReader(upstream);
-            const reader = isInternalGemini && !isGeminiCliDownstream && upstreamReader
-              ? createGeminiCliStreamReader(upstreamReader)
-              : upstreamReader;
-            const captureStreamChunks = debugTrace?.options.captureStreamChunks === true;
-            if (!reader) {
-              const latency = Date.now() - startTime;
-              const responseBody = captureStreamChunks
-                ? ''
-                : { stream: true, usage: EMPTY_PROXY_USAGE };
-              await recordGeminiChannelSuccessBestEffort(selected.channel.id, latency, actualModel);
-              await logProxy(
-                selected,
-                requestedModel,
-                'success',
-                upstream.status,
-                latency,
-                null,
-                retryCount,
-                downstreamPath,
-                upstreamPath,
-                clientContext,
-                0,
-                0,
-                0,
-                isStreamAction,
-                firstByteLatencyMs,
-              );
-              await safeInsertSurfaceProxyDebugAttempt(debugTrace, {
-                attemptIndex: retryCount,
-                endpoint: isInternalGemini ? 'gemini-internal' : 'gemini-native',
-                requestPath: upstreamPath,
-                targetUrl: directDispatchState.targetUrl,
-                runtimeExecutor: directDispatchState.runtimeExecutor,
-                requestHeaders: directDispatchState.requestHeaders,
-                requestBody: directDispatchState.requestBody,
-                responseStatus: upstream.status,
-                responseHeaders: buildSurfaceProxyDebugResponseHeaders(upstream),
-                responseBody,
-                rawErrorText: null,
-                recoverApplied,
-                downgradeDecision: false,
-                downgradeReason: null,
-                memoryWrite: null,
-              });
-              await finalizeDebugSuccess(
-                upstream.status,
-                upstreamPath,
-                buildSurfaceProxyDebugResponseHeaders(upstream),
-                responseBody,
-              );
-              return reply.code(upstream.status).type(contentType || 'text/event-stream').send('');
-            }
-            reply.hijack();
-            reply.raw.statusCode = upstream.status;
-            reply.raw.setHeader('Content-Type', contentType || 'text/event-stream');
-            const aggregateState = geminiGenerateContentTransformer.stream.createAggregateState();
-            const decoder = new TextDecoder();
-            let rest = '';
-            let rawStreamText = '';
-            try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (!value) continue;
-                const chunkText = decoder.decode(value, { stream: true });
-                if (captureStreamChunks) {
-                  rawStreamText += chunkText;
-                }
-                const consumed = geminiGenerateContentTransformer.stream.consumeUpstreamSseBuffer(
-                  aggregateState,
-                  rest + chunkText,
-                );
-                rest = consumed.rest;
-                for (const line of consumed.lines) {
-                  reply.raw.write(line);
-                }
-              }
-              const tail = decoder.decode();
-              if (tail) {
-                if (captureStreamChunks) {
-                  rawStreamText += tail;
-                }
-                const consumed = geminiGenerateContentTransformer.stream.consumeUpstreamSseBuffer(
-                  aggregateState,
-                  rest + tail,
-                );
-                for (const line of consumed.lines) {
-                  reply.raw.write(line);
-                }
-              }
-              const parsedUsage = parseProxyUsage(aggregateState);
-              const latency = Date.now() - startTime;
-              const responseBody = captureStreamChunks
-                ? rawStreamText
-                : { stream: true, usage: parsedUsage };
-              await recordGeminiChannelSuccessBestEffort(selected.channel.id, latency, actualModel);
-              await logProxy(
-                selected,
-                requestedModel,
-                'success',
-                upstream.status,
-                latency,
-                null,
-                retryCount,
-                downstreamPath,
-                upstreamPath,
-                clientContext,
-                parsedUsage.promptTokens,
-                parsedUsage.completionTokens,
-                parsedUsage.totalTokens,
-                isStreamAction,
-                firstByteLatencyMs,
-              );
-              await safeInsertSurfaceProxyDebugAttempt(debugTrace, {
-                attemptIndex: retryCount,
-                endpoint: isInternalGemini ? 'gemini-internal' : 'gemini-native',
-                requestPath: upstreamPath,
-                targetUrl: directDispatchState.targetUrl,
-                runtimeExecutor: directDispatchState.runtimeExecutor,
-                requestHeaders: directDispatchState.requestHeaders,
-                requestBody: directDispatchState.requestBody,
-                responseStatus: upstream.status,
-                responseHeaders: buildSurfaceProxyDebugResponseHeaders(upstream),
-                responseBody,
-                rawErrorText: null,
-                recoverApplied,
-                downgradeDecision: false,
-                downgradeReason: null,
-                memoryWrite: null,
-              });
-              await finalizeDebugSuccess(
-                upstream.status,
-                upstreamPath,
-                buildSurfaceProxyDebugResponseHeaders(upstream),
-                responseBody,
-              );
-              return;
-            } catch (error) {
-              const latency = Date.now() - startTime;
-              const errorMessage = error instanceof Error
-                ? error.message
-                : 'Gemini upstream stream failed';
-              const parsedUsage = parseProxyUsage(aggregateState);
-              const responseBody = captureStreamChunks
-                ? rawStreamText
-                : { stream: true, usage: parsedUsage, error: errorMessage };
-              await tokenRouter.recordFailure?.(selected.channel.id, {
-                status: 502,
-                errorText: errorMessage,
-              });
-              await logProxy(
-                selected,
-                requestedModel,
-                'failed',
-                502,
-                latency,
-                errorMessage,
-                retryCount,
-                downstreamPath,
-                upstreamPath,
-                clientContext,
-                parsedUsage.promptTokens,
-                parsedUsage.completionTokens,
-                parsedUsage.totalTokens,
-                isStreamAction,
-                firstByteLatencyMs,
-              );
-              await safeInsertSurfaceProxyDebugAttempt(debugTrace, {
-                attemptIndex: retryCount,
-                endpoint: isInternalGemini ? 'gemini-internal' : 'gemini-native',
-                requestPath: upstreamPath,
-                targetUrl: directDispatchState.targetUrl,
-                runtimeExecutor: directDispatchState.runtimeExecutor,
-                requestHeaders: directDispatchState.requestHeaders,
-                requestBody: directDispatchState.requestBody,
-                responseStatus: upstream.status,
-                responseHeaders: buildSurfaceProxyDebugResponseHeaders(upstream),
-                responseBody,
-                rawErrorText: errorMessage,
-                recoverApplied,
-                downgradeDecision: false,
-                downgradeReason: null,
-                memoryWrite: null,
-              });
-              await safeFinalizeSurfaceProxyDebugTrace(debugTrace, {
-                finalStatus: 'failed',
-                finalHttpStatus: upstream.status,
-                finalUpstreamPath: upstreamPath,
-                finalResponseHeaders: buildSurfaceProxyDebugResponseHeaders(upstream),
-                finalResponseBody: responseBody,
-              });
-              return;
-            } finally {
-              reader.releaseLock();
-              reply.raw.end();
-            }
-          }
-
-          const text = await readRuntimeResponseText(upstream);
-          const aggregateState = geminiGenerateContentTransformer.stream.createAggregateState();
-          let parsedUsage = EMPTY_PROXY_USAGE;
+          const state = stream.createStreamState();
+          const envelope = { upstream: isInternalGemini, downstream: isGeminiCliDownstream };
+          const aggregate = isInternalGemini && !isStreamAction && internalGeminiAction === 'streamGenerateContent';
+          let responsePayload: unknown;
+          let debugBody: unknown;
+          let failure: string | undefined;
           try {
-            const parsed = JSON.parse(text);
-            const unwrappedPayload = isInternalGemini && !isGeminiCliDownstream
-              ? unwrapGeminiCliPayload(parsed)
-              : parsed;
-            const responsePayload = isCountTokensAction
-              ? unwrappedPayload
-              : geminiGenerateContentTransformer.stream.serializeUpstreamJsonPayload(
-                aggregateState,
-                unwrappedPayload,
-                isStreamAction,
-              );
-            parsedUsage = parseProxyUsage(aggregateState);
-            const latency = Date.now() - startTime;
-            await recordGeminiChannelSuccessBestEffort(selected.channel.id, latency, actualModel);
-            await logProxy(
-              selected,
-              requestedModel,
-              'success',
-              upstream.status,
-              latency,
-              null,
-              retryCount,
-              downstreamPath,
-              upstreamPath,
-              clientContext,
-              parsedUsage.promptTokens,
-              parsedUsage.completionTokens,
-              parsedUsage.totalTokens,
-              isStreamAction,
-              firstByteLatencyMs,
-            );
-            await safeInsertSurfaceProxyDebugAttempt(debugTrace, {
-              attemptIndex: retryCount,
-              endpoint: isInternalGemini ? 'gemini-internal' : 'gemini-native',
-              requestPath: upstreamPath,
-              targetUrl: directDispatchState.targetUrl,
-              runtimeExecutor: directDispatchState.runtimeExecutor,
-              requestHeaders: directDispatchState.requestHeaders,
-              requestBody: directDispatchState.requestBody,
-              responseStatus: upstream.status,
-              responseHeaders: buildSurfaceProxyDebugResponseHeaders(upstream),
-              responseBody: responsePayload,
-              rawErrorText: null,
-              recoverApplied,
-              downgradeDecision: false,
-              downgradeReason: null,
-              memoryWrite: null,
-            });
-            await finalizeDebugSuccess(
-              upstream.status,
-              upstreamPath,
-              buildSurfaceProxyDebugResponseHeaders(upstream),
-              isGeminiCliDownstream && !isCountTokensAction
-                ? { response: responsePayload }
-                : responsePayload,
-            );
-            return reply.code(upstream.status).send(
-              isGeminiCliDownstream && !isCountTokensAction
-                ? { response: responsePayload }
-                : responsePayload,
-            );
-          } catch {
-            const latency = Date.now() - startTime;
-            await recordGeminiChannelSuccessBestEffort(selected.channel.id, latency, actualModel);
-            await logProxy(
-              selected,
-              requestedModel,
-              'success',
-              upstream.status,
-              latency,
-              null,
-              retryCount,
-              downstreamPath,
-              upstreamPath,
-              clientContext,
-              0,
-              0,
-              0,
-              isStreamAction,
-              firstByteLatencyMs,
-            );
-            await safeInsertSurfaceProxyDebugAttempt(debugTrace, {
-              attemptIndex: retryCount,
-              endpoint: isInternalGemini ? 'gemini-internal' : 'gemini-native',
-              requestPath: upstreamPath,
-              targetUrl: directDispatchState.targetUrl,
-              runtimeExecutor: directDispatchState.runtimeExecutor,
-              requestHeaders: directDispatchState.requestHeaders,
-              requestBody: directDispatchState.requestBody,
-              responseStatus: upstream.status,
-              responseHeaders: buildSurfaceProxyDebugResponseHeaders(upstream),
-              responseBody: text,
-              rawErrorText: null,
-              recoverApplied,
-              downgradeDecision: false,
-              downgradeReason: null,
-              memoryWrite: null,
-            });
-            await finalizeDebugSuccess(
-              upstream.status,
-              upstreamPath,
-              buildSurfaceProxyDebugResponseHeaders(upstream),
-              text,
-            );
-            return reply.code(upstream.status).type(contentType || 'application/json').send(text);
+            if (stream.isSseContentType(contentType)) {
+              const collected = aggregate ? stream.createAggregateState() : undefined;
+              let raw = '';
+              const capture = debugTrace?.options.captureStreamChunks === true;
+              await stream.readUpstreamSse({
+                reader: getSurfaceStreamReader(upstream, reply.raw), state, envelope, aggregate: collected,
+                write: collected ? undefined : writeStream,
+                capture: capture ? (text) => { raw += text; } : undefined,
+              });
+              failure = stream.getStreamFailure(state);
+              if (collected && !failure) responsePayload = stream.serializeAggregateForDownstream(collected, isGeminiCliDownstream);
+              debugBody = capture ? raw : { stream: true, usage: state.usage };
+            } else {
+              const result = stream.resolveUpstreamBody({
+                raw: await readRuntimeResponseText(upstream), contentType, state, envelope,
+                aggregate, countTokens: isCountTokensAction,
+              });
+              responsePayload = result.payload;
+              debugBody = result.payload;
+              failure = result.failure ?? (result.empty && config.proxyEmptyContentFailEnabled ? 'Empty Gemini response' : undefined);
+            }
+          } finally {
+            ({ parsedUsage, upstreamUsagePresent } = captureGeminiUsage(state.usage));
           }
+          await safeInsertSurfaceProxyDebugAttempt(debugTrace, {
+            attemptIndex: retryCount,
+            endpoint: isInternalGemini ? 'gemini-internal' : 'gemini-native',
+            requestPath: upstreamPath,
+            targetUrl: directDispatchState.targetUrl,
+            runtimeExecutor: directDispatchState.runtimeExecutor,
+            requestHeaders: directDispatchState.requestHeaders,
+            requestBody: directDispatchState.requestBody,
+            responseStatus: upstream.status,
+            responseHeaders: buildSurfaceProxyDebugResponseHeaders(upstream),
+            responseBody: debugBody,
+            rawErrorText: failure ?? null,
+            recoverApplied,
+            downgradeDecision: false,
+            downgradeReason: null,
+            memoryWrite: null,
+          });
+          if (failure) throw new Error(failure);
+          if (wasStreamCancelled(reply.raw)) throw new Error('Client disconnected');
+          await settleSuccess();
+          await finalizeDebugSuccess(upstream.status, upstreamPath, buildSurfaceProxyDebugResponseHeaders(upstream), debugBody);
+          if (streamStarted) return;
+          return reply.code(upstream.status).send(responsePayload);
         }
 
         if (isCountTokensAction) {
@@ -1367,24 +1087,9 @@ export async function geminiProxyRoute(app: FastifyInstance) {
             status: endpointResult.status,
             errorText: endpointResult.rawErrText || endpointResult.errText,
           });
-          await logProxy(
-            selected,
-            requestedModel,
-            'failed',
-            lastStatus,
-            Date.now() - startTime,
-            endpointResult.errText,
-            retryCount,
-            downstreamPath,
-            null,
-            clientContext,
-            0,
-            0,
-            0,
-            isStreamAction,
-            null,
-          );
-          if (canRetryChannelSelection(retryCount, forcedChannelId)) {
+          await logFailure(endpointResult.errText);
+          if (shouldRetryProxyRequest(lastStatus, endpointResult.rawErrText || endpointResult.errText)
+            && canRetryChannelSelection(retryCount, forcedChannelId)) {
             retryCount += 1;
             continue;
           }
@@ -1396,41 +1101,40 @@ export async function geminiProxyRoute(app: FastifyInstance) {
 
         upstreamPath = endpointResult.upstreamPath;
         const upstream = endpointResult.upstream;
-        const firstByteLatencyMs = getObservedResponseMeta(upstream)?.firstByteLatencyMs ?? null;
+        firstByteLatencyMs = getObservedResponseMeta(upstream)?.firstByteLatencyMs ?? null;
+        if (stream.isSseContentType(upstream.headers.get('content-type'))) {
+          const frames: unknown[] = [];
+          await geminiGenerateContentTransformer.compatibility.streamCompatibleGemini({
+            model: actualModel,
+            reader: getSurfaceStreamReader(upstream, reply.raw),
+            onPayload(payload) {
+              upstreamUsagePresent ||= hasProxyUsagePayload(payload);
+              parsedUsage = mergeProxyUsage(parsedUsage, parseProxyUsage(payload));
+            },
+            usage: () => upstreamUsagePresent ? parsedUsage : undefined,
+            write(payload) {
+              const frame = isGeminiCliDownstream ? { response: payload } : payload;
+              if (wantsSseEnvelope) writeStream(stream.serializeSsePayload(frame));
+              else frames.push(frame);
+            },
+          });
+          await settleSuccess();
+          await finalizeDebugSuccess(upstream.status, upstreamPath, buildSurfaceProxyDebugResponseHeaders(upstream), {
+            stream: true, usage: parsedUsage,
+          });
+          if (streamStarted) return;
+          return reply.code(upstream.status).send(frames);
+        }
         const rawText = await readRuntimeResponseText(upstream);
-        let upstreamData: unknown = rawText;
-        try {
-          upstreamData = JSON.parse(rawText);
-        } catch {}
-        const parsedUsage = parseProxyUsage(upstreamData);
+        const upstreamData = JSON.parse(rawText);
+        parsedUsage = parseProxyUsage(upstreamData);
+        upstreamUsagePresent = hasProxyUsagePayload(upstreamData);
+        if (upstreamData?.error) throw new Error(upstreamData.error.message || 'Upstream error');
         const normalizedFinal = normalizeUpstreamFinalResponse(upstreamData, actualModel, rawText);
         const geminiResponse = geminiGenerateContentTransformer.compatibility.serializeNormalizedFinalToGemini({
-          normalized: normalizedFinal,
-          usage: {
-            promptTokens: parsedUsage.promptTokens,
-            completionTokens: parsedUsage.completionTokens,
-            totalTokens: parsedUsage.totalTokens,
-          },
+          normalized: normalizedFinal, usage: upstreamUsagePresent ? parsedUsage : undefined,
         });
-        const latency = Date.now() - startTime;
-        await recordGeminiChannelSuccessBestEffort(selected.channel.id, latency, actualModel);
-        await logProxy(
-          selected,
-          requestedModel,
-          'success',
-          upstream.status,
-          latency,
-          null,
-          retryCount,
-          downstreamPath,
-          upstreamPath,
-          clientContext,
-          parsedUsage.promptTokens,
-          parsedUsage.completionTokens,
-          parsedUsage.totalTokens,
-          isStreamAction,
-          firstByteLatencyMs,
-        );
+        await settleSuccess();
         const downstreamPayload = isGeminiCliDownstream
           ? { response: geminiResponse }
           : geminiResponse;
@@ -1451,7 +1155,8 @@ export async function geminiProxyRoute(app: FastifyInstance) {
         return reply.code(upstream.status).send(downstreamPayload);
       } catch (error) {
         const failure = getSurfaceRequestFailure(error);
-        lastStatus = failure.status;
+        const cancelled = wasStreamCancelled(reply.raw);
+        lastStatus = cancelled ? 499 : failure.status;
         lastContentType = 'application/json';
         lastText = JSON.stringify({
           error: {
@@ -1460,29 +1165,18 @@ export async function geminiProxyRoute(app: FastifyInstance) {
           },
         });
         // 并发槽位耗尽时没有请求上游，不应降低当前通道的健康度。
-        if (!failure.isSiteConcurrencyBusy) {
+        if (!cancelled && !failure.isSiteConcurrencyBusy) {
           await tokenRouter.recordFailure?.(selected.channel.id, {
             status: failure.status,
             errorText: failure.message,
           });
         }
-        await logProxy(
-          selected,
-          requestedModel,
-          'failed',
-          lastStatus,
-          Date.now() - startTime,
-          failure.message,
-          retryCount,
-          downstreamPath,
-          upstreamPath || null,
-          clientContext,
-          0,
-          0,
-          0,
-          isStreamAction,
-          null,
-        );
+        await logFailure(cancelled ? 'Client disconnected' : failure.message);
+        if (streamStarted || cancelled) {
+          if (!cancelled && !reply.raw.writableEnded) reply.raw.end();
+          await finalizeDebugFailure(lastStatus, parseSurfaceProxyDebugTextPayload(lastText), upstreamPath || null);
+          return;
+        }
         if (canRetryChannelSelection(retryCount, forcedChannelId)) {
           retryCount += 1;
           continue;

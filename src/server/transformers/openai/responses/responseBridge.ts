@@ -1,17 +1,15 @@
+import { ensureResponseId } from './responseId.js';
+import { openAiUsageDetails } from '../usage.js';
+import { asTrimmedString, isNonNullObject, cloneJsonValue } from '../../../shared/values.js';
 import {
+  normalizeStopReason,
   normalizeUpstreamFinalResponse,
+  orderedContentBlocks,
+  stringifyToolInput,
   type NormalizedFinalResponse,
 } from '../../shared/normalized.js';
 import { decodeOpenAiEncryptedReasoning } from '../../shared/reasoningTransport.js';
 import { decodeResponsesMcpCompatToolCall } from './mcpCompatibility.js';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object';
-}
-
-function asTrimmedString(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
 
 let syntheticIdCounter = 0;
 
@@ -29,23 +27,6 @@ function toFunctionCallItemId(callId: string): string {
   return trimmed.startsWith('call_') ? `fc_${trimmed.slice('call_'.length)}` : `fc_${trimmed}`;
 }
 
-function cloneJson<T>(value: T): T {
-  if (Array.isArray(value)) {
-    return value.map((item) => cloneJson(item)) as T;
-  }
-  if (isRecord(value)) {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, cloneJson(item)]),
-    ) as T;
-  }
-  return value;
-}
-
-function ensureResponseId(rawId: string): string {
-  const trimmed = rawId.trim() || createSyntheticId('resp');
-  return trimmed.startsWith('resp_') ? trimmed : `resp_${trimmed}`;
-}
-
 function ensureMessageId(rawId: string): string {
   const trimmed = rawId.trim() || createSyntheticId('msg');
   return trimmed.startsWith('msg_') ? trimmed : `msg_${trimmed}`;
@@ -57,20 +38,11 @@ function ensureFunctionCallId(rawId: string): string {
   return trimmed.startsWith('call_') ? trimmed : `call_${trimmed}`;
 }
 
-function stringifyToolInput(input: unknown): string {
-  if (typeof input === 'string') return input;
-  if (!input || typeof input !== 'object') return '';
-  try {
-    return JSON.stringify(input);
-  } catch {
-    return '';
-  }
-}
-
 export type ResponsesUsageSummary = {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  upstreamUsagePresent?: boolean;
   inputTokensDetails?: Record<string, unknown>;
   outputTokensDetails?: Record<string, unknown>;
 };
@@ -86,39 +58,21 @@ export type ResponsesFinalSerializationMode = 'response' | 'compact';
 type ResponsesOutputItem = Record<string, unknown>;
 
 function extractToolCallsFromUpstream(payload: unknown): ResponsesToolCall[] {
-  if (!isRecord(payload)) return [];
+  if (!isNonNullObject(payload)) return [];
 
   if (Array.isArray(payload.choices)) {
     const choice = payload.choices[0];
-    const message = isRecord((choice as any)?.message) ? (choice as any).message : {};
+    const message = isNonNullObject((choice as any)?.message) ? (choice as any).message : {};
     const toolCalls = Array.isArray((message as any).tool_calls) ? (message as any).tool_calls : [];
     return toolCalls
       .map((item: unknown, index: number) => {
-        if (!isRecord(item)) return null;
-        const fn = isRecord(item.function) ? item.function : {};
+        if (!isNonNullObject(item)) return null;
+        const fn = isNonNullObject(item.function) ? item.function : {};
         const id = typeof item.id === 'string' && item.id.trim().length > 0
           ? item.id
           : `call_${index}`;
         const name = typeof fn.name === 'string' ? fn.name : '';
-        const args = typeof fn.arguments === 'string' ? fn.arguments : '';
-        return {
-          id: ensureFunctionCallId(id),
-          name,
-          arguments: args,
-        };
-      })
-      .filter((item): item is ResponsesToolCall => !!item);
-  }
-
-  if (payload.type === 'message' && Array.isArray(payload.content)) {
-    return payload.content
-      .map((item: unknown, index: number) => {
-        if (!isRecord(item) || item.type !== 'tool_use') return null;
-        const id = typeof item.id === 'string' && item.id.trim().length > 0
-          ? item.id
-          : `call_${index}`;
-        const name = typeof item.name === 'string' ? item.name : '';
-        const args = stringifyToolInput(item.input);
+        const args = stringifyToolInput(fn.arguments) ?? '';
         return {
           id: ensureFunctionCallId(id),
           name,
@@ -132,48 +86,42 @@ function extractToolCallsFromUpstream(payload: unknown): ResponsesToolCall[] {
 }
 
 function extractToolCallsFromNormalized(normalized: NormalizedFinalResponse): ResponsesToolCall[] {
-  return Array.isArray(normalized.toolCalls)
-    ? normalized.toolCalls
-      .map((item) => {
-        const id = ensureFunctionCallId(asTrimmedString(item.id));
-        const name = asTrimmedString(item.name);
-        if (!name) return null;
-        return {
-          id,
-          name,
-          arguments: typeof item.arguments === 'string' ? item.arguments : '',
-        };
-      })
-      .filter((item): item is ResponsesToolCall => !!item)
-    : [];
+  return normalized.toolCalls
+    .map((item) => {
+      const id = ensureFunctionCallId(item.id);
+      const name = item.name.trim();
+      if (!name) return null;
+      return { id, name, arguments: item.arguments };
+    })
+    .filter((item): item is ResponsesToolCall => !!item);
 }
 
 function extractAnnotationsFromUpstream(payload: unknown): unknown[] {
-  if (!isRecord(payload)) return [];
+  if (!isNonNullObject(payload)) return [];
 
   if (Array.isArray(payload.choices)) {
     const choice = payload.choices[0];
-    const message = isRecord((choice as any)?.message) ? (choice as any).message : {};
+    const message = isNonNullObject((choice as any)?.message) ? (choice as any).message : {};
     const annotations = Array.isArray((message as any).annotations) ? (message as any).annotations : [];
-    return annotations.map((item) => cloneJson(item));
+    return annotations.map((item) => cloneJsonValue(item));
   }
 
   if (payload.type === 'message' && Array.isArray(payload.content)) {
     const annotations = payload.content
-      .filter((item): item is Record<string, unknown> => isRecord(item))
+      .filter((item): item is Record<string, unknown> => isNonNullObject(item))
       .flatMap((item) => (Array.isArray(item.annotations) ? item.annotations : []));
-    return annotations.map((item) => cloneJson(item));
+    return annotations.map((item) => cloneJsonValue(item));
   }
 
   return [];
 }
 
 function extractSyntheticOutputItemsFromUpstream(payload: unknown): ResponsesOutputItem[] {
-  if (!isRecord(payload) || !Array.isArray(payload.output)) return [];
+  if (!isNonNullObject(payload) || !Array.isArray(payload.output)) return [];
 
   return payload.output
     .map((rawItem): ResponsesOutputItem | null => {
-      if (!isRecord(rawItem)) return null;
+      if (!isNonNullObject(rawItem)) return null;
       const itemType = asTrimmedString(rawItem.type).toLowerCase();
       if (!itemType) return null;
 
@@ -183,7 +131,7 @@ function extractSyntheticOutputItemsFromUpstream(payload: unknown): ResponsesOut
           type: 'message',
           role: asTrimmedString(rawItem.role) || 'assistant',
           status: asTrimmedString(rawItem.status) || 'completed',
-          content: Array.isArray(rawItem.content) ? cloneJson(rawItem.content) : [],
+          content: Array.isArray(rawItem.content) ? cloneJsonValue(rawItem.content) : [],
         };
       }
 
@@ -193,7 +141,7 @@ function extractSyntheticOutputItemsFromUpstream(payload: unknown): ResponsesOut
           type: 'reasoning',
           status: asTrimmedString(rawItem.status) || 'completed',
           encrypted_content: rawItem.encrypted_content,
-          summary: Array.isArray(rawItem.summary) ? cloneJson(rawItem.summary) : [],
+          summary: Array.isArray(rawItem.summary) ? cloneJsonValue(rawItem.summary) : [],
         };
       }
 
@@ -204,7 +152,7 @@ function extractSyntheticOutputItemsFromUpstream(payload: unknown): ResponsesOut
           status: asTrimmedString(rawItem.status) || 'completed',
           call_id: asTrimmedString(rawItem.call_id) || ensureFunctionCallId(asTrimmedString(rawItem.id)),
           name: asTrimmedString(rawItem.name),
-          arguments: typeof rawItem.arguments === 'string' ? rawItem.arguments : '',
+          arguments: stringifyToolInput(rawItem.arguments) ?? '',
         };
       }
 
@@ -215,7 +163,7 @@ function extractSyntheticOutputItemsFromUpstream(payload: unknown): ResponsesOut
           status: asTrimmedString(rawItem.status) || 'completed',
           call_id: asTrimmedString(rawItem.call_id) || ensureFunctionCallId(asTrimmedString(rawItem.id)),
           name: asTrimmedString(rawItem.name),
-          input: typeof rawItem.input === 'string' ? rawItem.input : '',
+          input: stringifyToolInput(rawItem.input) ?? '',
         };
       }
 
@@ -225,7 +173,7 @@ function extractSyntheticOutputItemsFromUpstream(payload: unknown): ResponsesOut
           type: itemType,
           status: asTrimmedString(rawItem.status) || 'completed',
           call_id: asTrimmedString(rawItem.call_id),
-          output: cloneJson(rawItem.output),
+          output: cloneJsonValue(rawItem.output),
         };
       }
 
@@ -234,19 +182,19 @@ function extractSyntheticOutputItemsFromUpstream(payload: unknown): ResponsesOut
           id: asTrimmedString(rawItem.id) || ensureMessageId(''),
           type: 'image_generation_call',
           status: asTrimmedString(rawItem.status) || 'completed',
-          result: cloneJson(rawItem.result),
-          partial_images: Array.isArray(rawItem.partial_images) ? cloneJson(rawItem.partial_images) : [],
-          ...(rawItem.background !== undefined ? { background: cloneJson(rawItem.background) } : {}),
-          ...(rawItem.mime_type !== undefined ? { mime_type: cloneJson(rawItem.mime_type) } : {}),
-          ...(rawItem.output_format !== undefined ? { output_format: cloneJson(rawItem.output_format) } : {}),
-          ...(rawItem.quality !== undefined ? { quality: cloneJson(rawItem.quality) } : {}),
-          ...(rawItem.size !== undefined ? { size: cloneJson(rawItem.size) } : {}),
-          ...(rawItem.revised_prompt !== undefined ? { revised_prompt: cloneJson(rawItem.revised_prompt) } : {}),
+          result: cloneJsonValue(rawItem.result),
+          partial_images: Array.isArray(rawItem.partial_images) ? cloneJsonValue(rawItem.partial_images) : [],
+          ...(rawItem.background !== undefined ? { background: cloneJsonValue(rawItem.background) } : {}),
+          ...(rawItem.mime_type !== undefined ? { mime_type: cloneJsonValue(rawItem.mime_type) } : {}),
+          ...(rawItem.output_format !== undefined ? { output_format: cloneJsonValue(rawItem.output_format) } : {}),
+          ...(rawItem.quality !== undefined ? { quality: cloneJsonValue(rawItem.quality) } : {}),
+          ...(rawItem.size !== undefined ? { size: cloneJsonValue(rawItem.size) } : {}),
+          ...(rawItem.revised_prompt !== undefined ? { revised_prompt: cloneJsonValue(rawItem.revised_prompt) } : {}),
         };
       }
 
       if (itemType.startsWith('mcp_')) {
-        return cloneJson(rawItem);
+        return cloneJsonValue(rawItem);
       }
 
       return null;
@@ -261,7 +209,7 @@ function collectOutputTextFromItems(items: ResponsesOutputItem[]): string {
     if (asTrimmedString(item.type).toLowerCase() !== 'message') continue;
     const content = Array.isArray(item.content) ? item.content : [];
     for (const part of content) {
-      if (!isRecord(part)) continue;
+      if (!isNonNullObject(part)) continue;
       const partType = asTrimmedString(part.type).toLowerCase();
       if ((partType === 'output_text' || partType === 'text') && typeof part.text === 'string') {
         textParts.push(part.text);
@@ -276,23 +224,23 @@ function extractSyntheticUsageDetails(upstreamPayload: unknown): {
   inputTokensDetails?: Record<string, unknown>;
   outputTokensDetails?: Record<string, unknown>;
 } {
-  if (!isRecord(upstreamPayload) || !isRecord(upstreamPayload.usage)) {
+  if (!isNonNullObject(upstreamPayload) || !isNonNullObject(upstreamPayload.usage)) {
     return {};
   }
 
   const usage = upstreamPayload.usage;
   const promptDetails = (
-    (isRecord(usage.input_tokens_details) ? usage.input_tokens_details : null)
-    ?? (isRecord(usage.prompt_tokens_details) ? usage.prompt_tokens_details : null)
+    (isNonNullObject(usage.input_tokens_details) ? usage.input_tokens_details : null)
+    ?? (isNonNullObject(usage.prompt_tokens_details) ? usage.prompt_tokens_details : null)
   );
   const completionDetails = (
-    (isRecord(usage.output_tokens_details) ? usage.output_tokens_details : null)
-    ?? (isRecord(usage.completion_tokens_details) ? usage.completion_tokens_details : null)
+    (isNonNullObject(usage.output_tokens_details) ? usage.output_tokens_details : null)
+    ?? (isNonNullObject(usage.completion_tokens_details) ? usage.completion_tokens_details : null)
   );
 
   return {
-    ...(promptDetails ? { inputTokensDetails: cloneJson(promptDetails) } : {}),
-    ...(completionDetails ? { outputTokensDetails: cloneJson(completionDetails) } : {}),
+    ...(promptDetails ? { inputTokensDetails: cloneJsonValue(promptDetails) } : {}),
+    ...(completionDetails ? { outputTokensDetails: cloneJsonValue(completionDetails) } : {}),
   };
 }
 
@@ -315,11 +263,12 @@ function buildResponsesUsagePayload(
     input_tokens: usage.promptTokens,
     output_tokens: usage.completionTokens,
     total_tokens: usage.totalTokens,
+    ...openAiUsageDetails(usage, 'responses'),
     ...(usage.inputTokensDetails ?? syntheticUsageDetails.inputTokensDetails
-      ? { input_tokens_details: cloneJson(usage.inputTokensDetails ?? syntheticUsageDetails.inputTokensDetails) }
+      ? { input_tokens_details: cloneJsonValue(usage.inputTokensDetails ?? syntheticUsageDetails.inputTokensDetails) }
       : {}),
     ...(usage.outputTokensDetails ?? syntheticUsageDetails.outputTokensDetails
-      ? { output_tokens_details: cloneJson(usage.outputTokensDetails ?? syntheticUsageDetails.outputTokensDetails) }
+      ? { output_tokens_details: cloneJsonValue(usage.outputTokensDetails ?? syntheticUsageDetails.outputTokensDetails) }
       : {}),
   };
 }
@@ -336,7 +285,7 @@ export function buildNormalizedFinalToOpenAiResponsesPayload(input: {
     usage,
     serializationMode = 'response',
   } = input;
-  if (isRecord(upstreamPayload)) {
+  if (isNonNullObject(upstreamPayload)) {
     if (upstreamPayload.object === 'response.compaction') {
       return upstreamPayload;
     }
@@ -345,26 +294,31 @@ export function buildNormalizedFinalToOpenAiResponsesPayload(input: {
     }
   }
 
-  const normalizedId = typeof normalized.id === 'string' && normalized.id.trim()
-    ? normalized.id.trim()
-    : createSyntheticId('resp');
-  const responseId = ensureResponseId(normalizedId);
+  // 归一化的工具调用可能优先给出 tool_calls。输出受限仍以源协议的显式原因为准。
+  const source = isNonNullObject(upstreamPayload) ? upstreamPayload : {};
+  const sourceReason = Array.isArray(source.choices) ? source.choices[0]?.finish_reason
+    : Array.isArray(source.candidates) ? source.candidates[0]?.finishReason : source.stop_reason;
+  const limited = normalized.finishReason === 'length' || normalizeStopReason(sourceReason) === 'length';
+  const filtered = normalized.finishReason === 'content_filter' || normalizeStopReason(sourceReason) === 'content_filter';
+  const reason = filtered ? 'content_filter' : limited ? 'max_output_tokens' : undefined;
+  const status = reason ? 'incomplete' : 'completed';
+  const normalizedId = normalized.id.trim() || createSyntheticId('resp');
+  const responseId = ensureResponseId(normalizedId, () => createSyntheticId('resp'));
   const messageId = ensureMessageId(normalizedId);
   const syntheticOutput = extractSyntheticOutputItemsFromUpstream(upstreamPayload);
   const syntheticUsageDetails = extractSyntheticUsageDetails(upstreamPayload);
   const toolCalls = (() => {
+    if (normalized.contentBlocks || normalized.refusal) return normalized.toolCalls;
     const extracted = extractToolCallsFromUpstream(upstreamPayload);
     if (extracted.length > 0) return extracted;
     return extractToolCallsFromNormalized(normalized);
   })();
-  const rawReasoningSignature = typeof normalized.reasoningSignature === 'string'
-    ? normalized.reasoningSignature.trim()
-    : '';
+  const rawReasoningSignature = normalized.reasoningSignature?.trim() ?? '';
   const encryptedReasoning = decodeOpenAiEncryptedReasoning(rawReasoningSignature)
     ?? (rawReasoningSignature && !rawReasoningSignature.startsWith('metapi:') ? rawReasoningSignature : null);
   const annotations = extractAnnotationsFromUpstream(upstreamPayload);
 
-  const output: Array<Record<string, unknown>> = syntheticOutput.map((item) => cloneJson(item));
+  const output: Array<Record<string, unknown>> = syntheticOutput.map((item) => cloneJsonValue(item));
   const hasReasoningItem = output.some((item) => asTrimmedString(item.type).toLowerCase() === 'reasoning');
   const hasMessageItem = output.some((item) => asTrimmedString(item.type).toLowerCase() === 'message');
   const hasToolLikeItem = output.some((item) => {
@@ -382,7 +336,7 @@ export function buildNormalizedFinalToOpenAiResponsesPayload(input: {
     const reasoningItem: Record<string, unknown> = {
       id: ensureMessageId(`${normalizedId}_reasoning`),
       type: 'reasoning',
-      status: 'completed',
+      status,
       summary: normalized.reasoningContent
         ? [{
           type: 'summary_text',
@@ -396,43 +350,44 @@ export function buildNormalizedFinalToOpenAiResponsesPayload(input: {
     output.push(reasoningItem);
   }
 
-  if ((normalized.content || (!hasToolLikeItem && output.length === 0 && toolCalls.length === 0)) && !hasMessageItem) {
-    const textPart: Record<string, unknown> = {
-      type: 'output_text',
-      text: normalized.content || '',
-    };
-    if (annotations.length > 0) {
-      textPart.annotations = annotations;
+  const blocks = orderedContentBlocks({ ...normalized, toolCalls });
+  if (!blocks.length && !output.length) blocks.push({ type: 'text', text: '' });
+  let messageCount = 0;
+  for (const block of blocks) {
+    if (block.type !== 'tool') {
+      if (hasMessageItem) continue;
+      const textPart: Record<string, unknown> = block.type === 'refusal'
+        ? { type: 'refusal', refusal: block.text } : { type: 'output_text', text: block.text };
+      if (block.type === 'text' && annotations.length > 0 && !messageCount) textPart.annotations = annotations;
+      const previous = output.at(-1);
+      if (previous?.type === 'message' && Array.isArray(previous.content)) {
+        previous.content.push(textPart);
+        continue;
+      }
+      output.push({
+        id: messageCount ? `${messageId}_${messageCount}` : messageId,
+        type: 'message',
+        role: 'assistant',
+        status,
+        content: [textPart],
+      });
+      messageCount++;
+      continue;
     }
-    output.push({
-      id: messageId,
-      type: 'message',
-      role: 'assistant',
-      status: 'completed',
-      content: [textPart],
+    if (hasToolLikeItem) continue;
+    const toolCall = toolCalls[block.index];
+    const mcpItem = decodeResponsesMcpCompatToolCall(toolCall.name, toolCall.arguments);
+    output.push(mcpItem ?? {
+      id: toFunctionCallItemId(toolCall.id),
+      type: 'function_call',
+      status,
+      call_id: toolCall.id,
+      name: toolCall.name,
+      arguments: toolCall.arguments,
     });
   }
 
-  if (toolCalls.length > 0 && !hasToolLikeItem) {
-    for (const toolCall of toolCalls) {
-      const mcpItem = decodeResponsesMcpCompatToolCall(toolCall.name, toolCall.arguments);
-      if (mcpItem) {
-        output.push(mcpItem);
-        continue;
-      }
-
-      output.push({
-        id: toFunctionCallItemId(toolCall.id),
-        type: 'function_call',
-        status: 'completed',
-        call_id: toolCall.id,
-        name: toolCall.name,
-        arguments: toolCall.arguments,
-      });
-    }
-  }
-
-  const usagePayload = buildResponsesUsagePayload(usage, syntheticUsageDetails);
+  const usagePayload = usage.upstreamUsagePresent === false ? null : buildResponsesUsagePayload(usage, syntheticUsageDetails);
   if (serializationMode === 'compact') {
     return {
       id: responseId,
@@ -447,19 +402,14 @@ export function buildNormalizedFinalToOpenAiResponsesPayload(input: {
     id: responseId,
     object: 'response',
     created_at: normalized.created,
-    status: 'completed',
+    status,
+    ...(reason ? { incomplete_details: { reason } } : {}),
     model: normalized.model,
     output,
     output_text: normalized.content || collectOutputTextFromItems(output),
     usage: usagePayload,
   };
 }
-
-export {
-  normalizeOpenAiResponsesFinalToNormalized as normalizeResponsesFinalPayload,
-  buildNormalizedFinalToOpenAiResponsesPayload as serializeResponsesFinalPayload,
-  buildNormalizedFinalToOpenAiResponsesPayload as toResponsesPayload,
-};
 
 export const openAiResponsesResponseBridge = {
   normalizeFinal: normalizeOpenAiResponsesFinalToNormalized,

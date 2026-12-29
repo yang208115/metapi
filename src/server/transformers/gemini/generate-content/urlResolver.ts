@@ -33,20 +33,19 @@ export function resolveGeminiNativeBaseUrl(baseUrl: string, apiVersion: string):
 export function resolveGeminiModelsUrl(
   baseUrl: string,
   apiVersion: string,
-  apiKey: string,
 ): string {
   const base = resolveGeminiNativeBaseUrl(baseUrl, apiVersion);
   const [path, query = ''] = base.split('?', 2);
   const params = new URLSearchParams(query);
-  params.set('key', apiKey);
-  return `${path}/models?${params.toString()}`;
+  params.delete('key');
+  const modelsPath = /\/models$/i.test(path) ? path : `${path}/models`;
+  return `${modelsPath}${params.size ? `?${params}` : ''}`;
 }
 
 export function resolveGeminiGenerateContentUrl(
   baseUrl: string,
   apiVersion: string,
   modelActionPath: string,
-  apiKey: string,
   search: string,
 ): string {
   const base = resolveGeminiNativeBaseUrl(baseUrl, apiVersion);
@@ -57,7 +56,7 @@ export function resolveGeminiGenerateContentUrl(
   for (const [key, value] of extraParams) {
     params.set(key, value);
   }
-  params.set('key', apiKey);
+  params.delete('key');
   const query = params.toString();
   return `${path}/${normalizedAction}${query ? `?${query}` : ''}`;
 }

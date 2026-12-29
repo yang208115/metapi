@@ -1,12 +1,7 @@
+import { asTrimmedString, isNonEmptyString, isRecord } from '../../../shared/values.js';
+import { readOpenAiImage } from '../../canonical/images.js';
+import { convertToolErrorMarker } from '../../canonical/toolResults.js';
 import { normalizeInputFileBlock, toResponsesInputFileBlock } from '../../shared/inputFile.js';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function asTrimmedString(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
 
 const RESPONSES_TOOL_CALL_ITEM_TYPES = new Set([
   'function_call',
@@ -48,14 +43,6 @@ function withNormalizedResponsesInputStatus(item: Record<string, unknown>): Reco
   return rest;
 }
 
-function firstNonEmptyTrimmedString(...values: unknown[]): string {
-  for (const value of values) {
-    const normalized = asTrimmedString(value);
-    if (normalized) return normalized;
-  }
-  return '';
-}
-
 function firstMeaningfulValue(...values: unknown[]): unknown {
   for (const value of values) {
     if (typeof value === 'string') {
@@ -69,16 +56,6 @@ function firstMeaningfulValue(...values: unknown[]): unknown {
 
 function toTextBlockType(role: string): 'input_text' | 'output_text' {
   return role === 'assistant' ? 'output_text' : 'input_text';
-}
-
-function normalizeImageUrlValue(value: unknown): string | Record<string, unknown> | null {
-  if (typeof value === 'string' && value.trim().length > 0) return value;
-  if (!isRecord(value)) return null;
-  const url = asTrimmedString(value.url);
-  if (url) return { ...value, url };
-  const imageUrl = asTrimmedString(value.image_url);
-  if (imageUrl) return imageUrl;
-  return Object.keys(value).length > 0 ? value : null;
 }
 
 function normalizeAudioInputValue(value: unknown): Record<string, unknown> | null {
@@ -98,36 +75,40 @@ function normalizeResponsesContentItem(
   role: string,
 ): Record<string, unknown> | null {
   if (typeof item === 'string') {
-    const text = item.trim();
-    return text ? { type: toTextBlockType(role), text } : null;
+    return item ? { type: toTextBlockType(role), text: item } : null;
   }
 
   if (!isRecord(item)) return null;
 
+  const marker = convertToolErrorMarker(item, 'responses');
+  if (marker) return marker;
   const type = asTrimmedString(item.type).toLowerCase();
-  if (!type) {
-    const text = firstNonEmptyTrimmedString(item.text, item.content, item.output_text);
-    return text ? { type: toTextBlockType(role), text } : null;
-  }
-
-  if (type === 'input_text' || type === 'output_text' || type === 'text') {
-    const text = firstNonEmptyTrimmedString(item.text, item.content, item.output_text);
-    if (!text) return null;
+  if (!type || type === 'input_text' || type === 'output_text' || type === 'text') {
+    const text = [item.text, item.content, item.output_text].find(isNonEmptyString) ?? item.text;
+    if (typeof text !== 'string' || !text) return null;
     return {
-      ...item,
-      type: type === 'text' ? toTextBlockType(role) : type,
+      ...(type ? item : {}),
+      type: !type || type === 'text' || role === 'tool' ? toTextBlockType(role) : type,
       text,
     };
   }
 
   if (type === 'input_image' || type === 'image_url') {
-    const imageUrl = normalizeImageUrlValue(item.image_url) ?? normalizeImageUrlValue(item.url);
-    if (!imageUrl) return null;
-    return {
-      ...item,
-      type: 'input_image',
-      image_url: imageUrl,
-    };
+    const { file_id: fileId, image_url: _rawImageUrl, url, ...fields } = item;
+    const image = readOpenAiImage(item);
+    if (image) {
+      return {
+        ...fields,
+        ...(url === undefined ? {} : { url }),
+        type: 'input_image',
+        image_url: image.url,
+        ...(image.detail ? { detail: image.detail } : {}),
+      };
+    }
+    const normalizedFileId = asTrimmedString(fileId);
+    return normalizedFileId
+      ? { ...fields, type: 'input_image', file_id: normalizedFileId }
+      : null;
   }
 
   if (type === 'input_audio') {
@@ -168,7 +149,7 @@ export function normalizeResponsesMessageContent(
   return content;
 }
 
-function toResponsesInputMessageFromText(text: string): Record<string, unknown> {
+export function toResponsesInputMessageFromText(text: string): Record<string, unknown> {
   return {
     type: 'message',
     role: 'user',
@@ -189,6 +170,10 @@ function normalizeResponsesToolLifecycleItem(item: Record<string, unknown>): Rec
     ...item,
     call_id: callId,
   };
+
+  if (RESPONSES_TOOL_OUTPUT_ITEM_TYPES.has(type) && Array.isArray(item.output)) {
+    normalized.output = normalizeResponsesMessageContent(item.output, 'tool');
+  }
 
   if (typeof item.id === 'string') {
     const id = asTrimmedString(item.id);
@@ -243,31 +228,19 @@ export function normalizeResponsesMessageItem(item: Record<string, unknown>): Re
     return normalizeResponsesToolLifecycleItem(item) ?? item;
   }
 
-  const role = asTrimmedString(item.role).toLowerCase() || 'user';
-  const normalizedContent = normalizeResponsesMessageContent(
-    firstMeaningfulValue(item.content, item.text),
-    role,
-  );
-
-  if (type === 'message') {
-    return withNormalizedResponsesInputStatus({
-      ...item,
-      role,
-      content: normalizedContent,
-    });
-  }
-
-  if (asTrimmedString(item.role)) {
-    return withNormalizedResponsesInputStatus({
-      ...item,
-      type: 'message',
-      role,
-      content: normalizedContent,
-    });
+  const rawRole = asTrimmedString(item.role);
+  if (type === 'message' || rawRole) {
+    const role = rawRole.toLowerCase() || 'user';
+    const message: Record<string, unknown> = { ...item, role };
+    if (type !== 'message') message.type = 'message';
+    // 没有可替代的 text 时保留原始空字符串，避免序列化时丢失必填的 content。
+    const content = firstMeaningfulValue(item.content, item.text);
+    if (content !== undefined) message.content = normalizeResponsesMessageContent(content, role);
+    return withNormalizedResponsesInputStatus(message);
   }
 
   if (typeof item.content === 'string' || typeof item.text === 'string') {
-    const text = firstNonEmptyTrimmedString(item.content, item.text);
+    const text = [item.content, item.text].find(isNonEmptyString);
     return text ? toResponsesInputMessageFromText(text) : item;
   }
 
@@ -276,16 +249,13 @@ export function normalizeResponsesMessageItem(item: Record<string, unknown>): Re
 
 export function normalizeResponsesInputForCompatibility(input: unknown): unknown {
   if (typeof input === 'string') {
-    const normalized = input.trim();
-    if (!normalized) return input;
-    return [toResponsesInputMessageFromText(normalized)];
+    return input.trim() ? [toResponsesInputMessageFromText(input)] : input;
   }
 
   if (Array.isArray(input)) {
     const normalized = input.flatMap((item) => {
       if (typeof item === 'string') {
-        const normalized = item.trim();
-        return normalized ? [toResponsesInputMessageFromText(normalized)] : [];
+        return item.trim() ? [toResponsesInputMessageFromText(item)] : [];
       }
       if (!isRecord(item)) return [item];
       return [normalizeResponsesMessageItem(item)];

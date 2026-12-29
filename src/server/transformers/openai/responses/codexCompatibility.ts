@@ -1,11 +1,5 @@
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object';
-}
-
-function asTrimmedString(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
-
+import { normalizePlatformAlias } from '../../../../shared/platformIdentity.js';
+import { asTrimmedString, isNonNullObject } from '../../../shared/values.js';
 export const CODEX_DEFAULT_INSTRUCTIONS = 'You are a helpful coding assistant.';
 
 function extractTextValue(content: Record<string, unknown>): string {
@@ -36,8 +30,7 @@ function splitExtractedSystemContent(content: unknown): {
   remainingContent?: unknown;
 } {
   if (typeof content === 'string') {
-    const trimmed = content.trim();
-    return trimmed ? { extractedTexts: [trimmed] } : { extractedTexts: [] };
+    return content.trim() ? { extractedTexts: [content] } : { extractedTexts: [] };
   }
 
   if (Array.isArray(content)) {
@@ -46,18 +39,16 @@ function splitExtractedSystemContent(content: unknown): {
 
     for (const item of content) {
       if (typeof item === 'string') {
-        const trimmed = item.trim();
-        if (trimmed) extractedTexts.push(trimmed);
-        else remainingItems.push(item);
+        extractedTexts.push(item);
         continue;
       }
 
-      if (!isRecord(item)) {
+      if (!isNonNullObject(item)) {
         remainingItems.push(item);
         continue;
       }
 
-      const textValue = extractTextValue(item).trim();
+      const textValue = extractTextValue(item);
       if (textValue && isTextOnlyContentRecord(item)) {
         extractedTexts.push(textValue);
         continue;
@@ -67,15 +58,15 @@ function splitExtractedSystemContent(content: unknown): {
     }
 
     return {
-      extractedTexts,
+      extractedTexts: extractedTexts.some((text) => text.trim()) ? extractedTexts : [],
       ...(remainingItems.length > 0 ? { remainingContent: remainingItems } : {}),
     };
   }
 
-  if (!isRecord(content)) return { extractedTexts: [] };
+  if (!isNonNullObject(content)) return { extractedTexts: [] };
 
-  const textValue = extractTextValue(content).trim();
-  if (textValue && isTextOnlyContentRecord(content)) {
+  const textValue = extractTextValue(content);
+  if (textValue.trim() && isTextOnlyContentRecord(content)) {
     return { extractedTexts: [textValue] };
   }
 
@@ -94,7 +85,7 @@ function extractSystemMessagesToInstructions(
   const remainingInput: unknown[] = [];
 
   for (const item of body.input) {
-    if (!isRecord(item)) {
+    if (!isNonNullObject(item)) {
       remainingInput.push(item);
       continue;
     }
@@ -109,7 +100,7 @@ function extractSystemMessagesToInstructions(
 
     const { extractedTexts, remainingContent } = splitExtractedSystemContent(item.content);
     if (extractedTexts.length > 0) {
-      extractedSystemTexts.push(extractedTexts.join('\n'));
+      extractedSystemTexts.push(extractedTexts.join(''));
       if (remainingContent !== undefined) {
         remainingInput.push({
           ...item,
@@ -149,11 +140,12 @@ function ensureCodexResponsesInstructions(
   };
 }
 
-function ensureCodexResponsesStoreFalse(
+export function applyResponsesStorePolicy(
   body: Record<string, unknown>,
   sitePlatform: string,
 ): Record<string, unknown> {
-  if (sitePlatform !== 'codex') return body;
+  const platform = normalizePlatformAlias(sitePlatform);
+  if ((platform !== 'codex' && platform !== 'sub2api') || body.store === false) return body;
   return {
     ...body,
     store: false,
@@ -186,7 +178,7 @@ export function normalizeCodexResponsesBodyForProxy(
   sitePlatform: string,
 ): Record<string, unknown> {
   if (sitePlatform !== 'codex') return body;
-  return ensureCodexResponsesStoreFalse(
+  return applyResponsesStorePolicy(
     stripCodexUnsupportedResponsesFields(
       ensureCodexResponsesInstructions(
         applyCodexResponsesCompatibility(body, sitePlatform),

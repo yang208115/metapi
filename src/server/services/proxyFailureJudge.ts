@@ -1,3 +1,6 @@
+import { isNonEmptyString as hasNonEmptyString, isRecord } from '../shared/values.js';
+import { hasChatRefusalOrAudio, readChatReasoning } from '../transformers/shared/messageText.js';
+import { hasBlockingFeedback, normalizeStopReason } from '../transformers/shared/normalized.js';
 import { config } from '../config.js';
 import { pullSseDataEvents } from './proxyUsageParser.js';
 
@@ -14,7 +17,7 @@ type UsageSummary = {
 
 function normalizeKeywords(values: string[]): string[] {
   return values
-    .map((item) => (typeof item === 'string' ? item.trim() : ''))
+    .map((item) => item.trim())
     .filter((item) => item.length > 0)
     .map((item) => item.toLowerCase());
 }
@@ -25,14 +28,6 @@ function toNonNegativeInt(value: unknown): number {
   return Math.max(0, Math.trunc(n));
 }
 
-function hasNonEmptyString(value: unknown): boolean {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
 function hasToolCallLike(value: unknown): boolean {
   if (!value) return false;
   if (Array.isArray(value)) return value.length > 0;
@@ -41,6 +36,7 @@ function hasToolCallLike(value: unknown): boolean {
 }
 
 function hasCompletionContentFromChoice(choice: any): boolean {
+  if (normalizeStopReason(choice?.finish_reason) === 'content_filter') return true;
   if (hasNonEmptyString(choice?.text)) return true;
   if (hasNonEmptyString(choice?.completion)) return true;
   if (hasNonEmptyString(choice?.output_text)) return true;
@@ -55,7 +51,7 @@ function hasCompletionContentFromChoice(choice: any): boolean {
     }
   }
 
-  if (hasNonEmptyString(message?.refusal)) return true;
+  if (hasChatRefusalOrAudio(message) || hasNonEmptyString(readChatReasoning(message))) return true;
   if (hasToolCallLike(message?.tool_calls)) return true;
   if (hasToolCallLike(message?.toolCalls)) return true;
   if (hasToolCallLike(message?.function_call)) return true;
@@ -68,7 +64,7 @@ function hasCompletionContentFromChoice(choice: any): boolean {
 
   const delta = choice?.delta;
   if (hasNonEmptyString(delta?.content)) return true;
-  if (hasNonEmptyString(delta?.refusal)) return true;
+  if (hasChatRefusalOrAudio(delta) || hasNonEmptyString(readChatReasoning(delta))) return true;
   if (hasToolCallLike(delta?.tool_calls)) return true;
   if (hasToolCallLike(delta?.toolCalls)) return true;
   if (hasToolCallLike(delta?.function_call)) return true;
@@ -80,6 +76,14 @@ function hasCompletionContentFromChoice(choice: any): boolean {
 function hasCompletionContentFromPayload(payload: unknown): boolean {
   if (!payload || typeof payload !== 'object') return false;
   const obj: any = payload;
+  if (obj.type === 'message' && obj.stop_reason === 'refusal') return true;
+  if (obj.status === 'incomplete' && obj.incomplete_details?.reason === 'content_filter') return true;
+  if (obj.type === 'response.refusal.done' && hasNonEmptyString(obj.refusal)) return true;
+  if ((obj.type === 'response.completed' || obj.type === 'response.incomplete') && isRecord(obj.response)) {
+    return hasCompletionContentFromPayload(obj.response);
+  }
+  if (hasBlockingFeedback(obj.promptFeedback) || (Array.isArray(obj.candidates)
+    && obj.candidates.some((c: { finishReason?: unknown }) => normalizeStopReason(c?.finishReason) === 'content_filter'))) return true;
 
   if (Array.isArray(obj?.choices)) {
     for (const choice of obj.choices) {
@@ -105,6 +109,7 @@ function hasCompletionContentFromPayload(payload: unknown): boolean {
             return true;
           }
           const partType = String((part as any)?.type || '').toLowerCase();
+          if (partType === 'refusal' && hasNonEmptyString(part?.refusal)) return true;
           if (partType.includes('function_call') || partType.includes('tool_call')) return true;
         }
       }
@@ -132,8 +137,7 @@ function hasCompletionContentFromPayload(payload: unknown): boolean {
   return false;
 }
 
-function detectHasUpstreamOutput(rawText: string): boolean {
-  const text = typeof rawText === 'string' ? rawText : '';
+function detectHasUpstreamOutput(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
 
@@ -174,8 +178,8 @@ export function detectProxyFailure(input: {
   completionTokens?: number;
   totalTokens?: number;
 }): FailureResult | null {
-  const rawText = typeof input.rawText === 'string' ? input.rawText : '';
-  const keywords = normalizeKeywords(config.proxyErrorKeywords || []);
+  const { rawText } = input;
+  const keywords = normalizeKeywords(config.proxyErrorKeywords);
   if (keywords.length > 0) {
     const normalizedText = rawText.toLowerCase();
     const matched = keywords.find((keyword) => normalizedText.includes(keyword));

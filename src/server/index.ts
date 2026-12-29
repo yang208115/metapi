@@ -5,6 +5,7 @@ import {
   buildFastifyOptions,
   config,
 } from './config.js';
+import { createAdminAuthHook, isApiPath, isProxyApiPath, normalizeRequestPath } from './middleware/apiPath.js';
 import { authMiddleware } from './middleware/auth.js';
 import { sitesRoutes } from './routes/api/sites.js';
 import { accountsRoutes } from './routes/api/accounts.js';
@@ -22,6 +23,7 @@ import { proxyRoutes } from './routes/proxy/router.js';
 import * as routeRefreshWorkflow from './services/routeRefreshWorkflow.js';
 import { startProxyFileRetentionService, stopProxyFileRetentionService } from './services/proxyFileRetentionService.js';
 import { setLegacyProxyLogRetentionFallbackEnabled, stopProxyLogRetentionService } from './services/proxyLogRetentionService.js';
+import { flushSiteRuntimeHealthPersistence } from './services/tokenRouter.js';
 import { buildStartupSummaryLines } from './services/startupInfo.js';
 import { repairStoredCreatedAtValues } from './services/storedTimestampRepairService.js';
 import { migrateSiteApiKeysToAccounts } from './services/siteApiKeyMigrationService.js';
@@ -190,12 +192,7 @@ app.addHook('onSend', async (request, reply, payload) => {
 
 await app.register(cors);
 
-// Auth middleware for /api routes
-app.addHook('onRequest', async (request, reply) => {
-  if (request.url.startsWith('/api/') && !isPublicApiRoute(request.url)) {
-    await authMiddleware(request, reply);
-  }
-});
+app.addHook('onRequest', createAdminAuthHook(authMiddleware, isPublicApiRoute));
 
 // Register API routes
 await app.register(sitesRoutes);
@@ -221,20 +218,21 @@ if (existsSync(webDir)) {
     root: webDir,
     prefix: '/',
     wildcard: false,
-    setHeaders: (res, filePath) => {
+    setHeaders: (reply, filePath) => {
       const normalizedPath = normalize(filePath);
       if (normalizedPath.includes(`${sep}assets${sep}`)) {
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        reply.header('Cache-Control', 'public, max-age=31536000, immutable');
         return;
       }
       if (normalizedPath.endsWith(`${sep}index.html`)) {
-        res.setHeader('Cache-Control', 'no-cache');
+        reply.header('Cache-Control', 'no-cache');
       }
     },
   });
   // SPA fallback
   app.setNotFoundHandler(async (request, reply) => {
-    if (!request.url.startsWith('/api/') && !request.url.startsWith('/v1/')) {
+    const path = normalizeRequestPath(request.url);
+    if (!isApiPath(path) && !isProxyApiPath(path)) {
       return reply.sendFile('index.html');
     }
     reply.code(404).send({ error: 'Not found' });
@@ -251,6 +249,7 @@ app.addHook('onClose', async () => {
   stopProxyLogRetentionService();
   stopLogCleanupScheduler();
   await stopUsageAggregationProjectorScheduler();
+  await flushSiteRuntimeHealthPersistence();
 });
 
 // Start server
@@ -259,8 +258,6 @@ try {
   const summaryLines = buildStartupSummaryLines({
     port: config.port,
     host: config.listenHost,
-    authToken: config.authToken,
-    proxyToken: config.proxyToken,
   });
   for (const line of summaryLines) {
     console.log(line);

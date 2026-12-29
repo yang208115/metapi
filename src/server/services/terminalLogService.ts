@@ -193,9 +193,10 @@ export function recordTerminalHttpError(input: {
   statusCode: number;
   payload: unknown;
 }): void {
-  const message = resolveHttpErrorMessage(input.payload);
+  const path = input.url.split('?')[0];
+  const message = resolveHttpErrorMessage(input.payload).replaceAll(input.url, path);
   const suffix = message ? `: ${message}` : '';
-  console.warn(`[http] ${input.method} ${input.url} -> ${input.statusCode}${suffix}`);
+  console.warn(`[http] ${input.method} ${path} -> ${input.statusCode}${suffix}`);
 }
 
 export function subscribeToTerminalLogs(

@@ -1,4 +1,5 @@
 import { TextDecoder } from 'node:util';
+import { getRequestClientIp } from '../../middleware/clientIp.js';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { config } from '../../config.js';
 import { reportProxyAllFailed } from '../../services/alertService.js';
@@ -47,7 +48,7 @@ import {
 } from '../../transformers/gemini/generate-content/cliBridge.js';
 import { isCodexResponsesSurface } from '../cliProfiles/codexProfile.js';
 import { getObservedResponseMeta } from '../firstByteTimeout.js';
-import { getRuntimeResponseReader, readRuntimeResponseText } from '../executors/types.js';
+import { readRuntimeResponseText } from '../executors/types.js';
 import { runCodexHttpSessionTask } from '../runtime/codexHttpSessionQueue.js';
 import {
   buildCodexSessionResponseStoreKey,
@@ -78,6 +79,8 @@ import {
   buildSurfaceStickySessionKey,
   clearSurfaceStickyChannel,
   createSurfaceFailureToolkit,
+  getSurfaceStreamReader,
+  wasStreamCancelled,
   createSurfaceDispatchRequest,
   getSurfaceStickyPreferredChannelId,
   recordSurfaceSuccess,
@@ -295,7 +298,7 @@ export async function handleOpenAiResponsesSurfaceRequest(
     const downstreamPolicy = getDownstreamRoutingPolicy(request);
     const forcedChannelId = getTesterForcedChannelId({
       headers: request.headers as Record<string, unknown>,
-      clientIp: request.ip,
+      clientIp: getRequestClientIp(request),
     });
     const downstreamApiKeyId = getProxyAuthContext(request)?.keyId ?? null;
     const maxRetries = getProxyMaxChannelRetries();
@@ -359,6 +362,12 @@ export async function handleOpenAiResponsesSurfaceRequest(
       });
 
       if (!selected) {
+        const lastFailure = failureToolkit.getLastFailure();
+        if (lastFailure) {
+          await reportProxyAllFailed({ model: requestedModel, reason: 'Upstream HTTP ' + lastFailure.status });
+          await finalizeDebugFailure(lastFailure.status, lastFailure.payload);
+          return reply.code(lastFailure.status).send(lastFailure.payload);
+        }
         const noChannelMessage = buildForcedChannelUnavailableMessage(forcedChannelId);
         await reportProxyAllFailed({
           model: requestedModel,
@@ -590,14 +599,15 @@ export async function handleOpenAiResponsesSurfaceRequest(
         const dispatchRequest = (
           endpointRequest: BuiltEndpointRequest,
           targetUrl?: string,
+          signal?: AbortSignal,
         ) => {
           if (!isCodexSite || !endpointRequest.path.startsWith('/responses')) {
-            return baseDispatchRequest(endpointRequest, targetUrl);
+            return baseDispatchRequest(endpointRequest, targetUrl, signal);
           }
           const sessionId = getCodexSessionHeaderValue(endpointRequest.headers);
           return runCodexHttpSessionTask(
             codexSessionStoreKey || sessionId,
-            () => baseDispatchRequest(endpointRequest, targetUrl),
+            () => baseDispatchRequest(endpointRequest, targetUrl, signal),
           );
         };
         const endpointStrategy = openAiResponsesTransformer.compatibility.createEndpointStrategy({
@@ -949,6 +959,7 @@ export async function handleOpenAiResponsesSurfaceRequest(
 	                  selected,
 	                });
               await failureToolkit.recordStreamFailure({
+	                  cancelled: wasStreamCancelled(reply.raw),
 	                  selected,
 	                  requestedModel,
                   modelName,
@@ -1040,6 +1051,7 @@ export async function handleOpenAiResponsesSurfaceRequest(
 	                selected,
 	              });
               await failureToolkit.recordStreamFailure({
+	                cancelled: wasStreamCancelled(reply.raw),
 	                selected,
 	                requestedModel,
                 modelName,
@@ -1125,6 +1137,7 @@ export async function handleOpenAiResponsesSurfaceRequest(
               const latency = Date.now() - startTime;
               if (streamResult.status === 'failed') {
                 await failureToolkit.recordStreamFailure({
+                  cancelled: wasStreamCancelled(reply.raw),
                   selected,
                   requestedModel,
                   modelName,
@@ -1158,7 +1171,7 @@ export async function handleOpenAiResponsesSurfaceRequest(
             replayReader = createSingleChunkStreamReader(rawText);
           }
 
-          const upstreamReader = replayReader ?? getRuntimeResponseReader(upstream);
+          const upstreamReader = replayReader ?? getSurfaceStreamReader(upstream, reply.raw);
           const baseReader = String(selected.site.platform || '').trim().toLowerCase() === 'gemini-cli' && upstreamReader
             ? createGeminiCliStreamReader(upstreamReader)
             : upstreamReader;
@@ -1191,6 +1204,7 @@ export async function handleOpenAiResponsesSurfaceRequest(
 	              selected,
 	            });
 	            await failureToolkit.recordStreamFailure({
+	              cancelled: wasStreamCancelled(reply.raw),
 	              selected,
 	              requestedModel,
               modelName,
@@ -1351,6 +1365,15 @@ export async function handleOpenAiResponsesSurfaceRequest(
 	          stickySessionKey,
 	          selected,
 	        });
+          if (wasStreamCancelled(reply.raw) || reply.raw.headersSent) {
+            const cancelled = wasStreamCancelled(reply.raw);
+            await failureToolkit.recordStreamFailure({
+              selected, requestedModel, modelName, cancelled, errorMessage: err?.message,
+              latencyMs: Date.now() - startTime, retryCount, runtimeFailureStatus: 502,
+            });
+            if (!cancelled && !reply.raw.writableEnded) reply.raw.end();
+            return;
+          }
           const endpointFailureStatus = typeof err?.status === 'number' ? err.status : null;
           if (err?.siteConcurrencyTimeout === true) {
             const failure = getSurfaceRequestFailure(err);

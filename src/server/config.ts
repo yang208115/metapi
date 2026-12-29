@@ -103,6 +103,7 @@ export function buildConfig(env: NodeJS.ProcessEnv) {
     smtpFrom: env.SMTP_FROM || '',
     smtpTo: env.SMTP_TO || '',
     notifyCooldownSec: Math.max(0, Math.trunc(parseNumber(env.NOTIFY_COOLDOWN_SEC, 300))),
+    trustedProxies: parseCsvList(env.TRUSTED_PROXIES),
     adminIpAllowlist: parseCsvList(env.ADMIN_IP_ALLOWLIST),
     port: Math.trunc(parseNumber(env.PORT, 4000)),
     listenHost: parseListenHost(env),
@@ -110,6 +111,7 @@ export function buildConfig(env: NodeJS.ProcessEnv) {
     dbType: parseDbType(env.DB_TYPE),
     dbUrl: (env.DB_URL || '').trim(),
     dbSsl: parseBoolean(env.DB_SSL, false),
+    dbSslCaPath: (env.DB_SSL_CA_PATH || '').trim(),
     requestBodyLimit: DEFAULT_REQUEST_BODY_LIMIT,
     routingFallbackUnitCost: Math.max(1e-6, parseNumber(env.ROUTING_FALLBACK_UNIT_COST, 1)),
     proxyFirstByteTimeoutSec: Math.max(0, Math.trunc(parseNumber(env.PROXY_FIRST_BYTE_TIMEOUT_SEC, 0))),
@@ -118,6 +120,9 @@ export function buildConfig(env: NodeJS.ProcessEnv) {
     ) ?? TOKEN_ROUTER_FAILURE_COOLDOWN_MAX_SEC_CEILING,
     tokenRouterCacheTtlMs: Math.max(100, Math.trunc(parseNumber(env.TOKEN_ROUTER_CACHE_TTL_MS, 1_500))),
     proxyMaxChannelAttempts: Math.max(1, Math.trunc(parseNumber(env.PROXY_MAX_CHANNEL_ATTEMPTS, 3))),
+    proxyRequestDecompression: parseBoolean(env.PROXY_REQUEST_DECOMPRESSION, false),
+    proxyApiKeyStickyEnabled: parseBoolean(env.PROXY_API_KEY_STICKY_ENABLED, false),
+    proxyPreferSameProtocol: parseBoolean(env.PROXY_PREFER_SAME_PROTOCOL, false),
     proxyStickySessionEnabled: parseBoolean(env.PROXY_STICKY_SESSION_ENABLED, true),
     proxyStickySessionTtlMs: Math.max(30_000, Math.trunc(parseNumber(env.PROXY_STICKY_SESSION_TTL_MS, 30 * 60 * 1000))),
     proxySessionChannelConcurrencyLimit: Math.max(0, Math.trunc(parseNumber(env.PROXY_SESSION_CHANNEL_CONCURRENCY_LIMIT, 2))),
@@ -168,8 +173,18 @@ export function buildFastifyOptions(
   loggerStream?: Writable,
 ): FastifyServerOptions {
   return {
-    logger: loggerStream ? { stream: loggerStream } : true,
-    trustProxy: true,
+    logger: {
+      ...(loggerStream ? { stream: loggerStream } : {}),
+      serializers: {
+        req: (request) => ({
+          method: request.method,
+          url: request.url.split('?')[0],
+          remoteAddress: request.socket.remoteAddress,
+        }),
+      },
+    },
+    // Resolve forwarded IPs explicitly from the socket peer in middleware/clientIp.
+    trustProxy: false,
     bodyLimit: appConfig.requestBodyLimit,
   };
 }

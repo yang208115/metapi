@@ -203,7 +203,7 @@ export async function createProxyDebugTrace(input: {
   await pruneProxyDebugTracesIfNeeded(Date.now(), config.proxyDebugRetentionHours);
 
   const inserted = await db.insert(schema.proxyDebugTraces).values({
-    downstreamPath: input.downstreamPath,
+    downstreamPath: input.downstreamPath.split('?')[0],
     clientKind: input.clientKind ?? null,
     sessionId: input.sessionId ?? null,
     traceHint: input.traceHint ?? null,
@@ -237,7 +237,7 @@ export async function startProxyDebugTraceSession(input: {
   }
 
   const trace = await createProxyDebugTrace({
-    downstreamPath: input.downstreamPath,
+    downstreamPath: input.downstreamPath.split('?')[0],
     clientKind: input.clientKind ?? null,
     sessionId: input.sessionId ?? null,
     traceHint: input.traceHint ?? null,
@@ -315,8 +315,8 @@ export async function insertProxyDebugAttempt(input: {
     traceId: input.traceId,
     attemptIndex: input.attemptIndex,
     endpoint: input.endpoint,
-    requestPath: input.requestPath,
-    targetUrl: input.targetUrl,
+    requestPath: input.requestPath.split('?')[0],
+    targetUrl: input.targetUrl.split('?')[0],
     runtimeExecutor: input.runtimeExecutor ?? null,
     requestHeadersJson: serializeHeaders(input.requestHeaders, maxBodyBytes),
     requestBodyJson: stringifyDebugValue(input.requestBody, maxBodyBytes),
@@ -365,7 +365,7 @@ export async function finalizeProxyDebugTrace(traceId: number, input: {
   await db.update(schema.proxyDebugTraces).set({
     finalStatus: input.finalStatus ?? null,
     finalHttpStatus: input.finalHttpStatus ?? null,
-    finalUpstreamPath: input.finalUpstreamPath ?? null,
+    finalUpstreamPath: input.finalUpstreamPath?.split('?')[0] ?? null,
     finalResponseHeadersJson: serializeHeaders(input.finalResponseHeaders, maxBodyBytes),
     finalResponseBodyJson: stringifyDebugValue(input.finalResponseBody, maxBodyBytes),
     updatedAt: now,

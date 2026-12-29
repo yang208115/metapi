@@ -1,6 +1,5 @@
 import Database from 'better-sqlite3';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -107,13 +106,18 @@ function splitMigrationStatements(sqlText: string): string[] {
     .filter((statement) => statement.length > 0);
 }
 
-function applySqliteMigrations(sqlite: Database.Database, migrationsFolder: string): void {
+function applySqliteMigrations(sqlite: Database.Database, migrationsFolder: string, throughMigration?: string) {
+  const applied = new Set<string>();
   for (const migrationFile of resolveMigrationFiles(migrationsFolder)) {
     const sqlText = readFileSync(join(migrationsFolder, migrationFile), 'utf8');
     for (const statement of splitMigrationStatements(sqlText)) {
       sqlite.exec(statement);
     }
+    applied.add(migrationFile);
+    if (migrationFile === throughMigration) return applied;
   }
+  if (throughMigration) throw new Error(`Missing schema baseline migration: ${throughMigration}`);
+  return applied;
 }
 
 function normalizeDefaultValue(defaultValue: string | null): string | null {
@@ -129,7 +133,7 @@ function normalizeLogicalType(columnName: string, declaredType: string, defaultV
   });
 }
 
-function readTables(sqlite: Database.Database): Record<string, SchemaContractTable> {
+function readTables(sqlite: Database.Database, appliedMigrations: ReadonlySet<string>): Record<string, SchemaContractTable> {
   const tables = sqlite.prepare(`
     SELECT name
     FROM sqlite_master
@@ -145,7 +149,10 @@ function readTables(sqlite: Database.Database): Record<string, SchemaContractTab
     const columns = Object.fromEntries(rows.map((row) => {
       const defaultValue = normalizeDefaultValue(row.dflt_value);
       return [row.name, {
-        logicalType: normalizeLogicalType(row.name, row.type, defaultValue),
+        logicalType: normalizeLogicalColumnType({
+          dialect: 'sqlite', tableName: table.name, columnName: row.name, declaredType: row.type,
+          defaultValue, appliedMigrations,
+        }),
         notNull: row.notnull === 1,
         defaultValue,
         primaryKey: row.pk > 0,
@@ -236,13 +243,16 @@ function readForeignKeys(sqlite: Database.Database, tables: Record<string, Schem
   return foreignKeys;
 }
 
-export function buildSchemaContractFromSqliteMigrations(migrationsFolder = resolveMigrationsFolder()): SchemaContract {
+export function buildSchemaContractFromSqliteMigrations(
+  migrationsFolder = resolveMigrationsFolder(),
+  throughMigration?: string,
+): SchemaContract {
   const sqlite = new Database(':memory:');
   sqlite.pragma('foreign_keys = ON');
 
   try {
-    applySqliteMigrations(sqlite, migrationsFolder);
-    const tables = readTables(sqlite);
+    const applied = applySqliteMigrations(sqlite, migrationsFolder, throughMigration);
+    const tables = readTables(sqlite, applied);
     const { indexes, uniques } = readIndexes(sqlite, tables);
     const foreignKeys = readForeignKeys(sqlite, tables);
 

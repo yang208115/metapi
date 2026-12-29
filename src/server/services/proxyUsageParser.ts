@@ -1,10 +1,23 @@
-interface ParsedProxyUsage {
+import { pullSseEventsWithDone } from '../transformers/shared/streamEvents.js';
+import { asRecord, isNonNullObject, isRecord } from '../shared/values.js';
+import { parseFiniteNumber, roundNonNegativeInteger } from '../shared/numbers.js';
+import {
+  normalizeGeminiUsage, readGeminiUsageSummary, type GeminiUsageSummary,
+} from '../transformers/gemini/generate-content/usage.js';
+
+export interface ParsedProxyUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
   cacheReadTokens: number;
   cacheCreationTokens: number;
   promptTokensIncludeCache: boolean | null;
+  // 流中候选与思考、普通提示与工具提示可能分别更新，合并前不能丢掉分项。
+  geminiUsage?: GeminiUsageSummary;
+  // Chat / Responses 的输出总数已含思考。这里只保留实报明细，不再加到计费数量。
+  reasoningTokens?: number;
+  // 账单匹配只看上游实际报告的分项。通用计费仍沿用原来的计数和缺省值。
+  reportedCache?: { read?: number; creation?: number; includedInPrompt?: boolean | null };
 }
 
 const ZERO_USAGE: ParsedProxyUsage = {
@@ -14,7 +27,26 @@ const ZERO_USAGE: ParsedProxyUsage = {
   cacheReadTokens: 0,
   cacheCreationTokens: 0,
   promptTokensIncludeCache: null,
+  reportedCache: {},
 };
+
+const CACHE_READ_KEYS = [
+  'cache_read_input_tokens',
+  'cacheReadInputTokens',
+  'prompt_cache_hit_tokens',
+  'promptCacheHitTokens',
+  'cached_tokens',
+  'cachedTokens',
+  'cache_read_tokens',
+  'cacheReadTokens',
+] as const;
+
+const CACHE_CREATION_KEYS = [
+  'cache_creation_input_tokens',
+  'cacheCreationInputTokens',
+  'cache_creation_tokens',
+  'cacheCreationTokens',
+] as const;
 
 const USAGE_DIRECT_KEYS = [
   'prompt_tokens',
@@ -29,8 +61,6 @@ const USAGE_DIRECT_KEYS = [
   'completionTokens',
   'completion_token_count',
   'completionTokenCount',
-  'candidates_token_count',
-  'candidatesTokenCount',
   'output_tokens',
   'outputTokens',
   'output_token_count',
@@ -39,18 +69,8 @@ const USAGE_DIRECT_KEYS = [
   'totalTokens',
   'total_token_count',
   'totalTokenCount',
-  'cache_read_input_tokens',
-  'cacheReadInputTokens',
-  'prompt_cache_hit_tokens',
-  'promptCacheHitTokens',
-  'cached_tokens',
-  'cachedTokens',
-  'cache_read_tokens',
-  'cacheReadTokens',
-  'cache_creation_input_tokens',
-  'cacheCreationInputTokens',
-  'cache_creation_tokens',
-  'cacheCreationTokens',
+  ...CACHE_READ_KEYS,
+  ...CACHE_CREATION_KEYS,
   'claude_cache_creation_5_m_tokens',
   'claudeCacheCreation5mTokens',
   'claude_cache_creation_1_h_tokens',
@@ -69,16 +89,6 @@ const USAGE_DETAIL_KEYS = [
   'cache_creation',
   'cacheCreation',
 ] as const;
-
-function toPositiveInt(value: unknown): number {
-  const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(n)) return 0;
-  return Math.max(0, Math.round(n));
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object';
-}
 
 function hasOwn(record: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key);
@@ -141,17 +151,17 @@ function collectUsageCandidates(payload: unknown): Array<Record<string, unknown>
   return candidates;
 }
 
-function firstPositiveInt(record: Record<string, unknown>, keys: string[]): number {
+function firstPositiveInt(record: Record<string, unknown>, keys: readonly string[]): number {
   for (const key of keys) {
-    const value = toPositiveInt(record[key]);
+    const value = roundNonNegativeInteger(record[key]);
     if (value > 0) return value;
   }
   return 0;
 }
 
 function sumNumericFields(value: unknown): number {
-  if (!isRecord(value)) return 0;
-  return Object.values(value).reduce<number>((sum, item) => sum + toPositiveInt(item), 0);
+  if (!isNonNullObject(value)) return 0;
+  return Object.values(value).reduce<number>((sum, item) => sum + roundNonNegativeInteger(item), 0);
 }
 
 function detectPromptTokensIncludeCache(record: Record<string, unknown>): boolean | null {
@@ -182,57 +192,48 @@ function detectPromptTokensIncludeCache(record: Record<string, unknown>): boolea
   return null;
 }
 
-function getCacheReadTokens(record: Record<string, unknown>): number {
-  const direct = firstPositiveInt(record, [
-    'cache_read_input_tokens',
-    'cacheReadInputTokens',
-    'prompt_cache_hit_tokens',
-    'promptCacheHitTokens',
-    'cached_tokens',
-    'cachedTokens',
-    'cache_read_tokens',
-    'cacheReadTokens',
-  ]);
-  if (direct > 0) return direct;
-
-  return Math.max(
-    toPositiveInt((record.prompt_tokens_details as any)?.cached_tokens),
-    toPositiveInt((record.promptTokensDetails as any)?.cachedTokens),
-    toPositiveInt((record.input_tokens_details as any)?.cached_tokens),
-    toPositiveInt((record.inputTokensDetails as any)?.cachedTokens),
-  );
+function isReportedCacheCount(value: unknown): boolean {
+  return (parseFiniteNumber(value) ?? -1) >= 0;
 }
 
-function getCacheCreationTokens(record: Record<string, unknown>): number {
-  const direct = firstPositiveInt(record, [
-    'cache_creation_input_tokens',
-    'cacheCreationInputTokens',
-    'cache_creation_tokens',
-    'cacheCreationTokens',
-  ]);
-  if (direct > 0) return direct;
-
-  const split = Math.max(
-    toPositiveInt((record.cache_creation as any)?.ephemeral_5m_input_tokens)
-      + toPositiveInt((record.cache_creation as any)?.ephemeral_1h_input_tokens),
-    toPositiveInt((record.cacheCreation as any)?.ephemeral5mInputTokens)
-      + toPositiveInt((record.cacheCreation as any)?.ephemeral1hInputTokens),
-    toPositiveInt(record.claude_cache_creation_5_m_tokens)
-      + toPositiveInt(record.claude_cache_creation_1_h_tokens),
-    toPositiveInt(record.claudeCacheCreation5mTokens)
-      + toPositiveInt(record.claudeCacheCreation1hTokens),
-  );
-  if (split > 0) return split;
-
-  return Math.max(
-    toPositiveInt((record.prompt_tokens_details as any)?.cache_creation_tokens),
-    toPositiveInt((record.promptTokensDetails as any)?.cacheCreationTokens),
-    toPositiveInt((record.input_tokens_details as any)?.cache_creation_tokens),
-    toPositiveInt((record.inputTokensDetails as any)?.cacheCreationTokens),
-  );
+function getCacheUsage(record: Record<string, unknown>) {
+  const prompt = asRecord(record.prompt_tokens_details);
+  const input = asRecord(record.input_tokens_details);
+  const promptCamel = asRecord(record.promptTokensDetails);
+  const inputCamel = asRecord(record.inputTokensDetails);
+  const creation = asRecord(record.cache_creation);
+  const creationCamel = asRecord(record.cacheCreation);
+  const readDetails = [prompt?.cached_tokens, promptCamel?.cachedTokens, input?.cached_tokens, inputCamel?.cachedTokens];
+  const creationDetails = [
+    prompt?.cache_creation_tokens, promptCamel?.cacheCreationTokens, input?.cache_creation_tokens, inputCamel?.cacheCreationTokens,
+  ];
+  const splits = [
+    [creation?.ephemeral_5m_input_tokens, creation?.ephemeral_1h_input_tokens],
+    [creationCamel?.ephemeral5mInputTokens, creationCamel?.ephemeral1hInputTokens],
+    [record.claude_cache_creation_5_m_tokens, record.claude_cache_creation_1_h_tokens],
+    [record.claudeCacheCreation5mTokens, record.claudeCacheCreation1hTokens],
+  ];
+  const cacheReadTokens = firstPositiveInt(record, CACHE_READ_KEYS) || Math.max(...readDetails.map(roundNonNegativeInteger));
+  const cacheCreationTokens = firstPositiveInt(record, CACHE_CREATION_KEYS)
+    || Math.max(...splits.map(([a, b]) => roundNonNegativeInteger(a) + roundNonNegativeInteger(b)))
+    || Math.max(...creationDetails.map(roundNonNegativeInteger));
+  const readReported = CACHE_READ_KEYS.some((key) => isReportedCacheCount(record[key])) || readDetails.some(isReportedCacheCount);
+  const creationReported = CACHE_CREATION_KEYS.some((key) => isReportedCacheCount(record[key]))
+    || creationDetails.some(isReportedCacheCount) || splits.some((pair) => pair.some(isReportedCacheCount));
+  return {
+    cacheReadTokens,
+    cacheCreationTokens,
+    reportedCache: {
+      read: readReported ? cacheReadTokens : undefined,
+      creation: creationReported ? cacheCreationTokens : undefined,
+    },
+  };
 }
 
-function parseUsageRecord(record: Record<string, unknown>): ParsedProxyUsage {
+function parseUsageRecord(record: Record<string, unknown>) {
+  const outputDetails = asRecord(record.completion_tokens_details ?? record.output_tokens_details
+    ?? record.completionTokensDetails ?? record.outputTokensDetails);
+  const reasoningTokens = parseFiniteNumber(outputDetails?.reasoning_tokens ?? outputDetails?.reasoningTokens);
   let promptTokens = firstPositiveInt(record, [
     'prompt_tokens',
     'promptTokens',
@@ -248,8 +249,6 @@ function parseUsageRecord(record: Record<string, unknown>): ParsedProxyUsage {
     'completionTokens',
     'completion_token_count',
     'completionTokenCount',
-    'candidates_token_count',
-    'candidatesTokenCount',
     'output_tokens',
     'outputTokens',
     'output_token_count',
@@ -261,9 +260,6 @@ function parseUsageRecord(record: Record<string, unknown>): ParsedProxyUsage {
     'total_token_count',
     'totalTokenCount',
   ]);
-  const cacheReadTokens = getCacheReadTokens(record);
-  const cacheCreationTokens = getCacheCreationTokens(record);
-  const promptTokensIncludeCache = detectPromptTokensIncludeCache(record);
 
   if (promptTokens <= 0) {
     promptTokens = Math.max(
@@ -298,25 +294,53 @@ function parseUsageRecord(record: Record<string, unknown>): ParsedProxyUsage {
     promptTokens,
     completionTokens,
     totalTokens: Math.max(totalTokens, promptTokens + completionTokens),
-    cacheReadTokens,
-    cacheCreationTokens,
-    promptTokensIncludeCache,
+    ...getCacheUsage(record),
+    ...(reasoningTokens != null && reasoningTokens >= 0 && { reasoningTokens: Math.round(reasoningTokens) }),
+    promptTokensIncludeCache: detectPromptTokensIncludeCache(record),
+  };
+}
+
+export function captureGeminiUsage(geminiUsage: GeminiUsageSummary): {
+  parsedUsage: ParsedProxyUsage;
+  upstreamUsagePresent: boolean;
+} {
+  const upstreamUsagePresent = Object.keys(geminiUsage).length > 0;
+  if (!upstreamUsagePresent) return { parsedUsage: { ...ZERO_USAGE }, upstreamUsagePresent };
+  const { promptTokens, completionTokens, totalTokens, cacheReadTokens, cacheCreationTokens } = normalizeGeminiUsage(geminiUsage);
+  return {
+    upstreamUsagePresent,
+    parsedUsage: {
+      promptTokens, completionTokens, totalTokens, cacheReadTokens, cacheCreationTokens,
+      promptTokensIncludeCache: true,
+      reportedCache: { read: geminiUsage.cachedContentTokenCount },
+      geminiUsage,
+    },
   };
 }
 
 export function parseProxyUsage(payload: unknown): ParsedProxyUsage {
   if (!payload || typeof payload !== 'object') return { ...ZERO_USAGE };
+  const geminiUsage = readGeminiUsageSummary(payload);
+  if (geminiUsage) return captureGeminiUsage(geminiUsage).parsedUsage;
   const candidates = collectUsageCandidates(payload);
 
   let best = { ...ZERO_USAGE };
   let bestScore = -1;
 
   for (const candidate of candidates) {
+    if (!USAGE_DIRECT_KEYS.some((key) => hasOwn(candidate, key))
+      && !USAGE_DETAIL_KEYS.some((key) => hasOwn(candidate, key))) continue;
     const parsed = parseUsageRecord(candidate);
-    const score = parsed.totalTokens > 0
-      ? (parsed.totalTokens * 10_000 + parsed.promptTokens + parsed.completionTokens)
-      : (parsed.promptTokens + parsed.completionTokens);
-    if (score > bestScore) {
+    const score = parsed.totalTokens * 10_000 + parsed.promptTokens + parsed.completionTokens;
+    if (parsed.totalTokens === 0 && candidate !== candidates[0]) {
+      // 仅带缓存的嵌套帧不参与通用计费，仍须保留它对账单归属的约束。
+      if (bestScore <= 0 && parsed.reasoningTokens !== undefined) best.reasoningTokens = parsed.reasoningTokens;
+      const cache = parsed.reportedCache;
+      if (bestScore <= 0 && (cache.read != null || cache.creation != null)
+        && best.reportedCache?.read == null && best.reportedCache?.creation == null) {
+        best.reportedCache = { ...cache, includedInPrompt: parsed.promptTokensIncludeCache };
+      }
+    } else if (score > bestScore) {
       best = parsed;
       bestScore = score;
     }
@@ -327,6 +351,8 @@ export function parseProxyUsage(payload: unknown): ParsedProxyUsage {
 
 export function hasProxyUsagePayload(payload: unknown): boolean {
   if (!payload || typeof payload !== 'object') return false;
+  const geminiUsage = readGeminiUsageSummary(payload);
+  if (geminiUsage) return Object.keys(geminiUsage).length > 0;
   const candidates = collectUsageCandidates(payload);
   return candidates.some((candidate) => (
     USAGE_DIRECT_KEYS.some((key) => hasOwn(candidate, key) && hasExplicitUsageValue(candidate[key]))
@@ -335,70 +361,51 @@ export function hasProxyUsagePayload(payload: unknown): boolean {
 }
 
 export function mergeProxyUsage(base: ParsedProxyUsage, incoming: ParsedProxyUsage): ParsedProxyUsage {
-  const normalizeUsage = (usage: ParsedProxyUsage): ParsedProxyUsage => ({
-    promptTokens: toPositiveInt(usage.promptTokens),
-    completionTokens: toPositiveInt(usage.completionTokens),
-    totalTokens: Math.max(
-      toPositiveInt(usage.totalTokens),
-      toPositiveInt(usage.promptTokens) + toPositiveInt(usage.completionTokens),
-    ),
-    cacheReadTokens: toPositiveInt(usage.cacheReadTokens),
-    cacheCreationTokens: toPositiveInt(usage.cacheCreationTokens),
-    promptTokensIncludeCache: usage.promptTokensIncludeCache ?? null,
-  });
-  const baseCacheReadTokens = toPositiveInt(base.cacheReadTokens);
-  const baseCacheCreationTokens = toPositiveInt(base.cacheCreationTokens);
-  const incomingCacheReadTokens = toPositiveInt(incoming.cacheReadTokens);
-  const incomingCacheCreationTokens = toPositiveInt(incoming.cacheCreationTokens);
-  const baseScore = base.totalTokens > 0
-    ? (base.totalTokens * 10_000 + base.promptTokens + base.completionTokens + baseCacheReadTokens + baseCacheCreationTokens)
-    : (base.promptTokens + base.completionTokens + baseCacheReadTokens + baseCacheCreationTokens);
-  const incomingScore = incoming.totalTokens > 0
-    ? (incoming.totalTokens * 10_000 + incoming.promptTokens + incoming.completionTokens + incomingCacheReadTokens + incomingCacheCreationTokens)
-    : (incoming.promptTokens + incoming.completionTokens + incomingCacheReadTokens + incomingCacheCreationTokens);
+  if (incoming.geminiUsage) {
+    return base.geminiUsage
+      ? captureGeminiUsage({ ...base.geminiUsage, ...incoming.geminiUsage }).parsedUsage
+      : incoming;
+  }
+  if (base.geminiUsage) return base;
 
-  if (incomingScore > baseScore) return normalizeUsage(incoming);
+  const baseCacheReadTokens = roundNonNegativeInteger(base.cacheReadTokens);
+  const baseCacheCreationTokens = roundNonNegativeInteger(base.cacheCreationTokens);
+  const incomingCacheReadTokens = roundNonNegativeInteger(incoming.cacheReadTokens);
+  const incomingCacheCreationTokens = roundNonNegativeInteger(incoming.cacheCreationTokens);
 
-  const promptTokens = Math.max(base.promptTokens, incoming.promptTokens);
-  const completionTokens = Math.max(base.completionTokens, incoming.completionTokens);
-  const totalTokens = Math.max(base.totalTokens, incoming.totalTokens, promptTokens + completionTokens);
+  const promptTokens = Math.max(roundNonNegativeInteger(base.promptTokens), roundNonNegativeInteger(incoming.promptTokens));
+  const completionTokens = Math.max(roundNonNegativeInteger(base.completionTokens), roundNonNegativeInteger(incoming.completionTokens));
+  const totalTokens = Math.max(
+    roundNonNegativeInteger(base.totalTokens),
+    roundNonNegativeInteger(incoming.totalTokens),
+    promptTokens + completionTokens,
+  );
   const cacheReadTokens = Math.max(baseCacheReadTokens, incomingCacheReadTokens);
   const cacheCreationTokens = Math.max(baseCacheCreationTokens, incomingCacheCreationTokens);
   const promptTokensIncludeCache = incoming.promptTokensIncludeCache ?? base.promptTokensIncludeCache;
+  const mergeReported = (count: number, a?: number, b?: number) => (
+    count > 0 || a != null || b != null ? Math.max(count, a ?? 0, b ?? 0) : undefined
+  );
 
-  return normalizeUsage({
+  return {
     promptTokens,
     completionTokens,
     totalTokens,
     cacheReadTokens,
     cacheCreationTokens,
-    promptTokensIncludeCache,
-  });
+    promptTokensIncludeCache: promptTokensIncludeCache ?? null,
+    ...((base.reasoningTokens !== undefined || incoming.reasoningTokens !== undefined) && {
+      reasoningTokens: Math.max(base.reasoningTokens ?? 0, incoming.reasoningTokens ?? 0),
+    }),
+    reportedCache: {
+      read: mergeReported(cacheReadTokens, base.reportedCache?.read, incoming.reportedCache?.read),
+      creation: mergeReported(cacheCreationTokens, base.reportedCache?.creation, incoming.reportedCache?.creation),
+      includedInPrompt: incoming.reportedCache?.includedInPrompt ?? base.reportedCache?.includedInPrompt,
+    },
+  };
 }
 
 export function pullSseDataEvents(buffer: string): { events: string[]; rest: string } {
-  const normalized = buffer.replace(/\r\n/g, '\n');
-  const events: string[] = [];
-  let rest = normalized;
-
-  while (true) {
-    const boundary = rest.indexOf('\n\n');
-    if (boundary < 0) break;
-    const block = rest.slice(0, boundary);
-    rest = rest.slice(boundary + 2);
-
-    if (!block.trim()) continue;
-
-    const dataLines = block
-      .split('\n')
-      .filter((line) => line.startsWith('data:'))
-      .map((line) => line.slice(5).trimStart());
-
-    if (dataLines.length <= 0) continue;
-    const payload = dataLines.join('\n').trim();
-    if (!payload || payload === '[DONE]') continue;
-    events.push(payload);
-  }
-
-  return { events, rest };
+  const { events, rest } = pullSseEventsWithDone(buffer);
+  return { events: events.map(({ data }) => data).filter((data) => data && data !== '[DONE]'), rest };
 }

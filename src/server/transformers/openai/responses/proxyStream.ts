@@ -1,6 +1,8 @@
-import { createProxyStreamLifecycle } from '../../shared/protocolLifecycle.js';
+import { isNonNullObject, parseJsonSafe } from '../../../shared/values.js';
+import { createGeminiStreamNormalizer } from '../../gemini/generate-content/streamBridge.js';
+import { classifyResponsesStreamEvent, createProxyStreamLifecycle, createUpstreamStreamCompletion, finalResponseFailure, hasPartialToolArguments } from '../../shared/protocolLifecycle.js';
 import { type ParsedSseEvent } from '../../shared/normalized.js';
-import { completeResponsesStream, createOpenAiResponsesAggregateState, failResponsesStream, serializeConvertedResponsesEvents } from './aggregator.js';
+import { completeResponsesStream, createOpenAiResponsesAggregateState, failResponsesStream, flushPendingResponsesText, getResponsesStreamFailureMessage, serializeConvertedResponsesEvents } from './aggregator.js';
 import {
   hasMeaningfulResponsesOutputItem,
   hasMeaningfulResponsesPayloadOutput,
@@ -28,7 +30,7 @@ type ResponsesProxyStreamResult = {
 type ResponsesProxyStreamSessionInput = {
   modelName: string;
   successfulUpstreamPath: string;
-  strictTerminalEvents?: boolean;
+  expectedChoices?: number;
   getUsage: () => {
     promptTokens: number;
     completionTokens: number;
@@ -42,21 +44,13 @@ type ResponsesProxyStreamSessionInput = {
   writeRaw: (chunk: string) => void;
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object';
-}
-
-function asTrimmedString(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
-
 function hasMeaningfulAggregateOutput(state: ReturnType<typeof createOpenAiResponsesAggregateState>): boolean {
   return state.outputItems.some((item) => hasMeaningfulResponsesOutputItem(item));
 }
 
-function shouldFailEmptyResponsesCompletion(input: {
+export function shouldFailEmptyResponsesCompletion(input: {
   payload: unknown;
-  state: ReturnType<typeof createOpenAiResponsesAggregateState>;
+  hasOutput: boolean;
   usage: {
     promptTokens: number;
     completionTokens: number;
@@ -64,137 +58,91 @@ function shouldFailEmptyResponsesCompletion(input: {
   };
 }): boolean {
   if (!config.proxyEmptyContentFailEnabled) return false;
-  const responsePayload = isRecord(input.payload) && isRecord(input.payload.response)
+  const responsePayload = isNonNullObject(input.payload) && isNonNullObject(input.payload.response)
     ? input.payload.response
     : null;
-  if (hasMeaningfulAggregateOutput(input.state)) return false;
+  if (input.hasOutput) return false;
   if (responsePayload && hasMeaningfulResponsesPayloadOutput(responsePayload)) return false;
   return input.usage.completionTokens <= 0;
 }
 
-function getResponsesStreamFailureMessage(payload: unknown, fallback = 'upstream stream failed'): string {
-  if (isRecord(payload)) {
-    if (isRecord(payload.error) && typeof payload.error.message === 'string' && payload.error.message.trim()) {
-      return payload.error.message.trim();
-    }
-    if (typeof payload.message === 'string' && payload.message.trim()) {
-      return payload.message.trim();
-    }
-    if (isRecord(payload.response) && isRecord(payload.response.error) && typeof payload.response.error.message === 'string' && payload.response.error.message.trim()) {
-      return payload.response.error.message.trim();
-    }
-  }
-  return fallback;
-}
+export { classifyResponsesStreamEvent };
 
 export function createResponsesProxyStreamSession(input: ResponsesProxyStreamSessionInput) {
   const streamContext = openAiResponsesStream.createContext(input.modelName);
   const responsesState = createOpenAiResponsesAggregateState(input.modelName);
-  const requiresExplicitTerminalEvent = input.strictTerminalEvents
-    || input.successfulUpstreamPath.endsWith('/responses')
-    || input.successfulUpstreamPath.endsWith('/responses/compact');
+  const completion = createUpstreamStreamCompletion(input.successfulUpstreamPath, input.expectedChoices);
+  responsesState.nativeResponses = completion.protocol === 'responses';
+  if (completion.protocol === 'messages') {
+    // Responses 把参数累计在对应的输出项里，正文和推理也占用输出下标。
+    streamContext.readMessageToolArguments = (index) => {
+      const outputIndex = responsesState.toolOutputIndices.get(index);
+      return outputIndex === undefined ? undefined : responsesState.outputItems[outputIndex]?.arguments;
+    };
+  }
+  const adaptGemini = completion.protocol === 'gemini' ? createGeminiStreamNormalizer(streamContext) : null;
   let finalized = false;
-  let terminalEventSeen = false;
-  let terminalResult: ResponsesProxyStreamResult = {
-    status: 'completed',
-    errorMessage: null,
-  };
+  let terminalResult: ResponsesProxyStreamResult = { status: 'completed', errorMessage: null };
 
-  const finalize = () => {
+  const fail = (payload: unknown, interrupted = false) => {
     if (finalized) return;
     finalized = true;
-    terminalResult = {
-      status: 'completed',
-      errorMessage: null,
-    };
-    input.writeLines(completeResponsesStream(responsesState, streamContext, input.getUsage()));
+    terminalResult = { status: 'failed', errorMessage: getResponsesStreamFailureMessage(payload) };
+    input.writeLines(failResponsesStream(responsesState, streamContext, input.getUsage(), payload, interrupted));
   };
 
-  const fail = (payload: unknown, fallbackMessage?: string) => {
+  const closeOut = (done = false) => {
     if (finalized) return;
+    const brokenTool = !responsesState.nativeResponses && (streamContext.messageToolInputs?.size || responsesState.outputItems.some(
+      (item) => item?.type === 'function_call' && hasPartialToolArguments(item.arguments),
+    ));
+    if (brokenTool || !(done ? completion.acceptDone() : completion.confirmed)) {
+      fail({ error: { message: brokenTool ? 'Incomplete upstream tool input' : completion.missing } }, true);
+      return;
+    }
     finalized = true;
-    terminalResult = {
-      status: 'failed',
-      errorMessage: getResponsesStreamFailureMessage(payload, fallbackMessage),
-    };
-    input.writeLines(failResponsesStream(responsesState, streamContext, input.getUsage(), payload));
-  };
-
-  const complete = () => {
-    terminalResult = {
-      status: 'completed',
-      errorMessage: null,
-    };
-  };
-
-  const closeOut = () => {
-    if (finalized) return;
-    if (terminalEventSeen) {
-      finalize();
-      return;
-    }
-    if (requiresExplicitTerminalEvent) {
-      fail({
-        type: 'response.failed',
-        error: {
-          message: 'stream closed before response.completed',
-        },
-      }, 'stream closed before response.completed');
-      return;
-    }
-    finalize();
+    input.writeLines(completeResponsesStream(responsesState, streamContext, input.getUsage(), completion.limited));
   };
 
   const handleEventBlock = (eventBlock: ParsedSseEvent): boolean => {
-    if (eventBlock.data === '[DONE]') {
-      closeOut();
+    if (eventBlock.data === '[DONE]' && !classifyResponsesStreamEvent(eventBlock, null).isFailureEvent) {
+      closeOut(true);
       return true;
     }
 
-    let parsedPayload: unknown = null;
-    try {
-      parsedPayload = JSON.parse(eventBlock.data);
-    } catch {
-      parsedPayload = null;
-    }
-
-    if (isRecord(parsedPayload)) {
-      input.onParsedPayload?.(parsedPayload);
-    }
-
-    const payloadType = (isRecord(parsedPayload) && typeof parsedPayload.type === 'string')
-      ? parsedPayload.type
-      : '';
-    const isFailureEvent = (
-      eventBlock.event === 'error'
-      || eventBlock.event === 'response.failed'
-      || payloadType === 'error'
-      || payloadType === 'response.failed'
-    );
+    const raw = parseJsonSafe<unknown>(eventBlock.data);
+    const parsedPayload = isNonNullObject(raw) && !Array.isArray(raw) && !raw.type && eventBlock.event
+      ? { ...raw, type: eventBlock.event } : raw;
+    if (isNonNullObject(parsedPayload)) input.onParsedPayload?.(parsedPayload);
+    const { isFailureEvent, isCompletedEvent, isIncompleteEvent } = isNonNullObject(parsedPayload)
+      ? completion.observe(parsedPayload, eventBlock)
+      : classifyResponsesStreamEvent(eventBlock, parsedPayload);
     if (isFailureEvent) {
       fail(parsedPayload);
       return true;
     }
-    const isIncompleteEvent = eventBlock.event === 'response.incomplete' || payloadType === 'response.incomplete';
+    if ((isCompletedEvent || isIncompleteEvent) && !completion.confirmed) {
+      fail({ error: { message: completion.missing } }, true);
+      return true;
+    }
 
-    if (isRecord(parsedPayload)) {
-      const normalizedEvent = openAiResponsesStream.normalizeEvent(parsedPayload, streamContext, input.modelName);
-      let convertedLines = serializeConvertedResponsesEvents({
-        state: responsesState,
-        streamContext,
-        event: normalizedEvent,
-        usage: input.getUsage(),
-      });
+    if (isNonNullObject(parsedPayload)) {
+      const events = adaptGemini ? adaptGemini(parsedPayload, completion.confirmed)
+        : [openAiResponsesStream.normalizeEvent(parsedPayload, streamContext, input.modelName)];
+      const usage = input.getUsage();
+      let convertedLines = events.flatMap((event) => serializeConvertedResponsesEvents({
+        state: responsesState, streamContext, event, usage,
+      }));
       if (isIncompleteEvent) {
         convertedLines = preserveMeaningfulResponsesTerminalPayload(convertedLines, 'response.incomplete', parsedPayload);
-      } else if (eventBlock.event === 'response.completed' || payloadType === 'response.completed') {
+      } else if (isCompletedEvent) {
         convertedLines = preserveMeaningfulResponsesTerminalPayload(convertedLines, 'response.completed', parsedPayload);
       }
       if (
-        (eventBlock.event === 'response.completed' || payloadType === 'response.completed')
+        isCompletedEvent
         && shouldFailEmptyResponsesCompletion({
           payload: parsedPayload,
-          state: responsesState,
+          hasOutput: hasMeaningfulAggregateOutput(responsesState),
           usage: input.getUsage(),
         })
       ) {
@@ -203,13 +151,13 @@ export function createResponsesProxyStreamSession(input: ResponsesProxyStreamSes
           error: {
             message: 'Upstream returned empty content',
           },
-        }, 'Upstream returned empty content');
+        });
         return true;
       }
       input.writeLines(convertedLines);
-      if (eventBlock.event === 'response.completed' || payloadType === 'response.completed' || isIncompleteEvent) {
-        terminalEventSeen = true;
-        complete();
+      if (isCompletedEvent || isIncompleteEvent) {
+        closeOut();
+        return true;
       }
       return false;
     }
@@ -229,10 +177,8 @@ export function createResponsesProxyStreamSession(input: ResponsesProxyStreamSes
         input.onParsedPayload?.(payload);
       }
 
-      const payloadType = (isRecord(payload) && typeof payload.type === 'string')
-        ? payload.type
-        : '';
-      if (payloadType === 'error' || payloadType === 'response.failed') {
+      const failure = finalResponseFailure(payload);
+      if (failure) {
         fail(payload);
         response?.end();
         return terminalResult;
@@ -250,7 +196,7 @@ export function createResponsesProxyStreamSession(input: ResponsesProxyStreamSes
       streamContext.created = normalizedFinal.created;
       if (!isIncompletePayload && shouldFailEmptyResponsesCompletion({
         payload: { type: 'response.completed', response: streamPayload },
-        state: responsesState,
+        hasOutput: hasMeaningfulAggregateOutput(responsesState),
         usage: input.getUsage(),
       })) {
         fail({
@@ -258,7 +204,7 @@ export function createResponsesProxyStreamSession(input: ResponsesProxyStreamSes
           error: {
             message: 'Upstream returned empty content',
           },
-        }, 'Upstream returned empty content');
+        });
         response?.end();
         return terminalResult;
       }
@@ -279,6 +225,12 @@ export function createResponsesProxyStreamSession(input: ResponsesProxyStreamSes
         pullEvents: (buffer) => openAiResponsesStream.pullSseEvents(buffer),
         handleEvent: handleEventBlock,
         onEof: closeOut,
+        hasConfirmedEnd: () => completion.confirmed,
+        onReadError() {
+          const lines = flushPendingResponsesText(responsesState, streamContext, input.getUsage());
+          if (lines.length) input.writeLines(lines);
+          closeOut();
+        },
       });
       await lifecycle.run();
       return terminalResult;

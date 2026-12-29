@@ -1,21 +1,11 @@
-import { existsSync, readFileSync } from 'node:fs';
 import { writeDialectArtifactFiles } from '../../src/server/db/schemaArtifactGenerator.js';
 import {
-  resolveGeneratedSchemaContractPath,
-  type SchemaContract,
+  buildSchemaContractFromSqliteMigrations,
   writeSchemaContractFile,
 } from '../../src/server/db/schemaContract.js';
 
-function readPreviousSchemaContract(): SchemaContract | null {
-  const contractPath = resolveGeneratedSchemaContractPath();
-  if (!existsSync(contractPath)) {
-    return null;
-  }
-
-  return JSON.parse(readFileSync(contractPath, 'utf8')) as SchemaContract;
-}
-
-const previousContract = readPreviousSchemaContract();
+// 从迁移历史生成固定基线，重复运行不能抹掉已签入的扩容语句。
+const previousContract = buildSchemaContractFromSqliteMigrations(undefined, '0028_proxy_request_outcomes.sql');
 const contract = writeSchemaContractFile();
 writeDialectArtifactFiles(contract, previousContract);
 const tableCount = Object.keys(contract.tables).length;

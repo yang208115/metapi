@@ -1,3 +1,7 @@
+import { asTrimmedString, isRecord, cloneJsonValue } from '../../shared/values.js';
+import { readOpenAiImage, toChatImage } from './images.js';
+import { readOpenAiFormat, toChatFormat } from './outputFormat.js';
+import { readChatToolResult, toChatToolResult } from './toolResults.js';
 import {
   canonicalAttachmentFromInputFileBlock,
   canonicalAttachmentToNormalizedInputFile,
@@ -32,41 +36,6 @@ type CanonicalRequestFromOpenAiBodyInput = {
   continuation?: CanonicalContinuation;
 };
 
-function asTrimmedString(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function cloneJsonValue<T>(value: T): T {
-  if (Array.isArray(value)) {
-    return value.map((item) => cloneJsonValue(item)) as T;
-  }
-  if (isRecord(value)) {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, cloneJsonValue(item)]),
-    ) as T;
-  }
-  return value;
-}
-
-function safeJsonStringify(value: unknown): string {
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return '';
-  }
-}
-
-function joinNonEmpty(parts: string[]): string {
-  return parts
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0)
-    .join('\n\n');
-}
-
 function normalizeRole(value: unknown): CanonicalMessageRole {
   const role = asTrimmedString(value).toLowerCase();
   switch (role) {
@@ -80,7 +49,7 @@ function normalizeRole(value: unknown): CanonicalMessageRole {
   }
 }
 
-function openAiContentToCanonicalParts(content: unknown): CanonicalContentPart[] {
+export function openAiContentToCanonicalParts(content: unknown): CanonicalContentPart[] {
   if (typeof content === 'string') {
     return content ? [{ type: 'text', text: content }] : [];
   }
@@ -97,23 +66,18 @@ function openAiContentToCanonicalParts(content: unknown): CanonicalContentPart[]
 
     const type = asTrimmedString(item.type).toLowerCase();
     if (type === 'text' || type === 'input_text' || type === 'output_text') {
-      const text = asTrimmedString(item.text);
-      if (text) parts.push({ type: 'text', text });
+      const text = item.text;
+      if (typeof text === 'string' && text) parts.push({ type: 'text', text });
       continue;
     }
     if (type === 'reasoning' || type === 'thinking' || type === 'redacted_reasoning') {
-      const text = asTrimmedString(item.text ?? item.reasoning ?? item.thinking);
-      if (text) parts.push({ type: 'text', text, thought: true });
+      const text = item.text ?? item.reasoning ?? item.thinking;
+      if (typeof text === 'string' && text) parts.push({ type: 'text', text, thought: true });
       continue;
     }
-    if (type === 'image_url' && isRecord(item.image_url)) {
-      const url = asTrimmedString(item.image_url.url);
-      if (url) parts.push({ type: 'image', url });
-      continue;
-    }
-    if (type === 'input_image' && isRecord(item.image_url)) {
-      const url = asTrimmedString(item.image_url.url);
-      if (url) parts.push({ type: 'image', url });
+    if (type === 'image_url' || type === 'input_image') {
+      const image = readOpenAiImage(item);
+      if (image) parts.push(image);
       continue;
     }
     if (type === 'input_file' || type === 'file') {
@@ -139,11 +103,9 @@ function appendAssistantReasoningPart(
   parts: CanonicalContentPart[],
   rawMessage: Record<string, unknown>,
 ): void {
-  const directReasoning = joinNonEmpty([
-    asTrimmedString(rawMessage.reasoning_content),
-    asTrimmedString(rawMessage.reasoning),
-  ]);
-  if (!directReasoning) return;
+  const directReasoning = [rawMessage.reasoning_content, rawMessage.reasoning]
+    .filter((value): value is string => typeof value === 'string').join('');
+  if (!directReasoning.trim()) return;
 
   const alreadyPresent = parts.some((part) => (
     part.type === 'text'
@@ -278,22 +240,9 @@ export function canonicalRequestFromOpenAiBody(
 
     if (role === 'tool') {
       const toolCallId = asTrimmedString(rawMessage.tool_call_id ?? rawMessage.id);
-      const rawContent = rawMessage.content;
-      const resultText = typeof rawContent === 'string'
-        ? rawContent
-        : (!Array.isArray(rawContent) && !isRecord(rawContent) ? safeJsonStringify(rawContent ?? '') : '');
       messages.push({
         role: 'tool',
-        parts: [{
-          type: 'tool_result',
-          toolCallId: toolCallId || 'tool',
-          ...(resultText ? { resultText } : {}),
-          ...(Array.isArray(rawContent)
-            ? { resultContent: cloneJsonValue(rawContent) as Array<string | Record<string, unknown>> }
-            : (isRecord(rawContent)
-                ? { resultContent: [cloneJsonValue(rawContent) as Record<string, unknown>] }
-                : {})),
-        }],
+        parts: [cloneJsonValue(readChatToolResult(toolCallId || 'tool', rawMessage.content))],
       });
       continue;
     }
@@ -310,7 +259,7 @@ export function canonicalRequestFromOpenAiBody(
       const name = asTrimmedString(toolCall.name ?? fn.name);
       const argumentsJson = typeof fn.arguments === 'string'
         ? fn.arguments
-        : safeJsonStringify(fn.arguments ?? toolCall.arguments ?? {});
+        : JSON.stringify(fn.arguments ?? toolCall.arguments ?? {});
       if (!name) continue;
       parts.push({
         type: 'tool_call',
@@ -349,15 +298,16 @@ export function canonicalRequestFromOpenAiBody(
   };
 
   return createCanonicalRequestEnvelope({
-    operation: input.operation ?? 'generate',
+    operation: input.operation,
     surface: input.surface,
-    cliProfile: input.cliProfile ?? 'generic',
+    cliProfile: input.cliProfile,
     requestedModel: asTrimmedString(body.model),
     stream: body.stream === true,
+    outputFormat: readOpenAiFormat(body.response_format, 'chat') ?? undefined,
     messages,
     ...(reasoningResult.reasoning ? { reasoning: reasoningResult.reasoning } : {}),
-    ...(parseTools(body.tools) ? { tools: parseTools(body.tools) } : {}),
-    ...(parseToolChoice(body.tool_choice) !== undefined ? { toolChoice: parseToolChoice(body.tool_choice) } : {}),
+    tools: parseTools(body.tools),
+    toolChoice: parseToolChoice(body.tool_choice),
     ...(continuation ? { continuation } : {}),
     ...(metadata ? { metadata } : {}),
     ...(attachments ? { attachments } : {}),
@@ -371,7 +321,7 @@ function canonicalPartsToOpenAiContent(
 ): { content: string | Array<Record<string, unknown>>; reasoning?: string; toolCalls?: Array<Record<string, unknown>> } {
   const contentBlocks: Array<Record<string, unknown>> = [];
   const toolCalls: Array<Record<string, unknown>> = [];
-  const visibleText: string[] = [];
+  let textOnly = true;
   const reasoningText: string[] = [];
 
   for (const part of parts) {
@@ -379,17 +329,14 @@ function canonicalPartsToOpenAiContent(
       if (part.thought === true) {
         reasoningText.push(part.text);
       } else {
-        visibleText.push(part.text);
+        contentBlocks.push({ type: 'text', text: part.text });
       }
       continue;
     }
     if (part.type === 'image') {
-      const url = asTrimmedString(part.url ?? part.dataUrl);
-      if (url) {
-        contentBlocks.push({
-          type: 'image_url',
-          image_url: { url },
-        });
+      if (part.url || part.dataUrl) {
+        contentBlocks.push(toChatImage(part));
+        textOnly = false;
       }
       continue;
     }
@@ -403,6 +350,7 @@ function canonicalPartsToOpenAiContent(
         ...(part.mimeType !== undefined ? { mimeType: part.mimeType } : {}),
       });
       contentBlocks.push(toOpenAiChatFileBlock(normalizedFile));
+      textOnly = false;
       continue;
     }
     if (part.type === 'tool_call') {
@@ -420,30 +368,15 @@ function canonicalPartsToOpenAiContent(
       const text = part.resultText
         ?? (typeof part.resultContent === 'string'
           ? part.resultContent
-          : safeJsonStringify(part.resultJson ?? part.resultContent ?? ''));
+          : JSON.stringify(part.resultJson ?? part.resultContent ?? ''));
       if (text) {
-        visibleText.push(text);
+        contentBlocks.push({ type: 'text', text });
       }
     }
   }
 
-  if (contentBlocks.length <= 0) {
-    return {
-      content: visibleText.join(''),
-      ...(reasoningText.length > 0 ? { reasoning: reasoningText.join('') } : {}),
-      ...(toolCalls.length > 0 ? { toolCalls } : {}),
-    };
-  }
-
-  if (visibleText.length > 0) {
-    contentBlocks.unshift({
-      type: 'text',
-      text: visibleText.join(''),
-    });
-  }
-
   return {
-    content: contentBlocks,
+    content: textOnly ? contentBlocks.map((block) => block.text).join('') : contentBlocks,
     ...(reasoningText.length > 0 ? { reasoning: reasoningText.join('') } : {}),
     ...(toolCalls.length > 0 ? { toolCalls } : {}),
   };
@@ -474,9 +407,7 @@ export function canonicalRequestToOpenAiChatBody(
         messages.push({
           role: 'tool',
           tool_call_id: part.toolCallId,
-          content: part.resultContent
-            ?? part.resultText
-            ?? safeJsonStringify(part.resultJson ?? ''),
+          content: toChatToolResult(part),
         });
       }
       continue;
@@ -492,11 +423,8 @@ export function canonicalRequestToOpenAiChatBody(
     }
     if (message.phase) nextMessage.phase = message.phase;
     if (message.reasoningSignature) nextMessage.reasoning_signature = message.reasoningSignature;
-    if (message.role === 'assistant' && converted.toolCalls && converted.toolCalls.length > 0) {
+    if (message.role === 'assistant' && converted.toolCalls) {
       nextMessage.tool_calls = converted.toolCalls;
-      if (typeof nextMessage.content !== 'string' && (nextMessage.content as Array<unknown>).length <= 0) {
-        nextMessage.content = '';
-      }
     }
     messages.push(nextMessage);
   }
@@ -507,6 +435,7 @@ export function canonicalRequestToOpenAiChatBody(
     messages,
   };
 
+  if (request.outputFormat) body.response_format = toChatFormat(request.outputFormat);
   if (request.reasoning?.effort) body.reasoning_effort = request.reasoning.effort;
   if (request.reasoning?.budgetTokens !== undefined) body.reasoning_budget = request.reasoning.budgetTokens;
   if (request.reasoning?.summary) body.reasoning_summary = request.reasoning.summary;
@@ -527,13 +456,13 @@ export function canonicalRequestToOpenAiChatBody(
     ? cloneJsonValue(request.metadata)
     : {};
   applyOpenAiCompatibleContinuation(body, request.continuation, metadata);
-  if (Array.isArray(request.attachments) && request.attachments.length > 0) {
+  if (request.attachments?.length) {
     body.attachments = cloneJsonValue(request.attachments);
   }
-  if (Array.isArray(request.tools) && request.tools.length > 0) {
+  if (request.tools?.length) {
     body.tools = request.tools.map((tool) => {
       if ('raw' in tool) {
-        const raw = cloneJsonValue(tool.raw) as Record<string, unknown>;
+        const raw = cloneJsonValue(tool.raw);
         if (typeof raw.type !== 'string' || raw.type.trim().length === 0) {
           raw.type = tool.type;
         }

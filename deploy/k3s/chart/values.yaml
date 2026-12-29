@@ -22,9 +22,14 @@ persistence:
 env:
   authToken: ""
   proxyToken: ""
+  proxyApiKeyStickyEnabled: "false"
+  proxyRequestDecompression: "false"
+  proxyPreferSameProtocol: "false"
   dbType: postgres
   dbUrl: ""
   dbSsl: "false"
+  dbSslCaPath: ""
+  trustedProxies: ""
   dataDir: /app/data
   port: "4000"
   tz: Asia/Shanghai

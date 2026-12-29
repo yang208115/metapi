@@ -1,5 +1,9 @@
-import { normalizeUpstreamFinalResponse, toClaudeStopReason, type NormalizedFinalResponse } from '../../shared/normalized.js';
-import { decodeAnthropicReasoningSignature } from '../../shared/reasoningTransport.js';
+import { asTrimmedString, isRecord, parseJsonOrValue, parseJsonSafe, cloneJsonValue } from '../../../shared/values.js';
+import { buildClaudeMessageId } from '../../shared/streamEvents.js';
+import {
+  normalizeUpstreamFinalResponse, toClaudeStopReason, toClaudeTextAndToolBlocks, type NormalizedFinalResponse,
+} from '../../shared/normalized.js';
+import { cleanAnthropicReasoningSignature } from '../../shared/reasoningTransport.js';
 import { toAnthropicUsagePayload } from './usage.js';
 
 type AnthropicRecord = Record<string, unknown>;
@@ -7,57 +11,13 @@ type AnthropicRecord = Record<string, unknown>;
 export type AnthropicMessagesNormalizedFinalResponse = NormalizedFinalResponse & {
   nativeContent?: AnthropicRecord[];
   stopSequence?: string | null;
+  nativeStopReason?: string;
   usagePayload?: AnthropicRecord;
 };
 
-function isRecord(value: unknown): value is AnthropicRecord {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function cloneJsonValue<T>(value: T): T {
-  if (Array.isArray(value)) {
-    return value.map((item) => cloneJsonValue(item)) as T;
-  }
-  if (isRecord(value)) {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, cloneJsonValue(item)]),
-    ) as T;
-  }
-  return value;
-}
-
-function asTrimmedString(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
-
-function parseJsonLike(raw: string): unknown {
-  const trimmed = raw.trim();
-  if (!trimmed) return {};
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    return { value: raw };
-  }
-}
-
-function buildClaudeMessageId(sourceId: string): string {
-  if (sourceId.startsWith('msg_')) return sourceId;
-  const sanitized = sourceId.replace(/[^A-Za-z0-9_-]/g, '_');
-  return `msg_${sanitized || Date.now()}`;
-}
-
-function cleanAnthropicReasoningSignature(value: unknown): string | null {
-  const raw = typeof value === 'string' ? value.trim() : '';
-  if (!raw) return null;
-  const decoded = decodeAnthropicReasoningSignature(raw);
-  if (decoded) return decoded;
-  if (raw.startsWith('metapi:')) return null;
-  return raw;
-}
-
-function buildAnthropicContent(normalized: NormalizedFinalResponse): Array<Record<string, unknown>> {
+export function buildAnthropicContent(normalized: NormalizedFinalResponse): Array<Record<string, unknown>> {
   const anthropicNormalized = normalized as AnthropicMessagesNormalizedFinalResponse;
-  if (Array.isArray(anthropicNormalized.nativeContent) && anthropicNormalized.nativeContent.length > 0) {
+  if (anthropicNormalized.nativeContent?.length) {
     return anthropicNormalized.nativeContent.map((block) => {
       const cloned = cloneJsonValue(block);
       const blockType = asTrimmedString(cloned.type).toLowerCase();
@@ -75,7 +35,7 @@ function buildAnthropicContent(normalized: NormalizedFinalResponse): Array<Recor
   if (normalized.reasoningContent || cleanSignature) {
     const thinkingBlock: Record<string, unknown> = {
       type: 'thinking',
-      thinking: normalized.reasoningContent || '',
+      thinking: normalized.reasoningContent,
     };
     if (cleanSignature) {
       thinkingBlock.signature = cleanSignature;
@@ -88,22 +48,7 @@ function buildAnthropicContent(normalized: NormalizedFinalResponse): Array<Recor
       data: normalized.redactedReasoningContent,
     });
   }
-  if (normalized.content) {
-    contentBlocks.push({
-      type: 'text',
-      text: normalized.content,
-    });
-  }
-  const toolCalls = Array.isArray(normalized.toolCalls) ? normalized.toolCalls : [];
-  for (let index = 0; index < toolCalls.length; index += 1) {
-    const toolCall = toolCalls[index];
-    contentBlocks.push({
-      type: 'tool_use',
-      id: toolCall.id || `toolu_${index}`,
-      name: toolCall.name || `tool_${index}`,
-      input: parseJsonLike(toolCall.arguments || ''),
-    });
-  }
+  contentBlocks.push(...toClaudeTextAndToolBlocks(normalized));
   return contentBlocks.length > 0
     ? contentBlocks
     : [{ type: 'text', text: '' }];
@@ -117,7 +62,15 @@ function extractNativeAnthropicContent(payload: unknown): AnthropicRecord[] | un
   return content.length > 0 ? content : undefined;
 }
 
+export function toAnthropicCustomToolInput(input: unknown): AnthropicRecord {
+  if (isRecord(input)) return cloneJsonValue(input);
+  const raw = typeof input === 'string' ? input : JSON.stringify(input) ?? '';
+  const parsed = parseJsonSafe(raw);
+  return isRecord(parsed) ? parsed : { value: raw };
+}
+
 function extractAnthropicContentFromResponsesPayload(payload: unknown): AnthropicRecord[] | undefined {
+  if (isRecord(payload) && payload.type === 'response.completed') payload = payload.response;
   if (!isRecord(payload) || !Array.isArray(payload.output)) return undefined;
 
   const contentBlocks: AnthropicRecord[] = [];
@@ -150,6 +103,9 @@ function extractAnthropicContentFromResponsesPayload(payload: unknown): Anthropi
       for (const part of parts) {
         if (!isRecord(part)) continue;
         const partType = asTrimmedString(part.type).toLowerCase();
+        if (partType === 'refusal' && typeof part.refusal === 'string') {
+          contentBlocks.push({ type: 'text', text: part.refusal });
+        }
         if ((partType === 'output_text' || partType === 'text') && typeof part.text === 'string') {
           contentBlocks.push({
             type: 'text',
@@ -160,13 +116,16 @@ function extractAnthropicContentFromResponsesPayload(payload: unknown): Anthropi
       continue;
     }
 
-    if (itemType === 'function_call') {
+    if (itemType === 'function_call' || itemType === 'custom_tool_call') {
+      const input = itemType === 'custom_tool_call' ? outputItem.input : outputItem.arguments;
       const toolUseId = asTrimmedString(outputItem.call_id) || asTrimmedString(outputItem.id) || `toolu_${contentBlocks.length}`;
       contentBlocks.push({
         type: 'tool_use',
         id: toolUseId,
         name: asTrimmedString(outputItem.name) || 'tool',
-        input: parseJsonLike(typeof outputItem.arguments === 'string' ? outputItem.arguments : ''),
+        input: itemType === 'custom_tool_call'
+          ? toAnthropicCustomToolInput(input)
+          : isRecord(input) ? cloneJsonValue(input) : parseJsonOrValue(typeof input === 'string' ? input : ''),
       });
       continue;
     }
@@ -238,11 +197,15 @@ export function normalizeAnthropicMessagesFinalToNormalized(
 ): AnthropicMessagesNormalizedFinalResponse {
   const nativeContent = extractNativeAnthropicContent(payload) ?? extractAnthropicContentFromResponsesPayload(payload);
   const stopSequence = extractStopSequence(payload);
+  const stopReason = isRecord(payload) && payload.type === 'message' ? asTrimmedString(payload.stop_reason) : '';
+  const nativeStopReason = ['end_turn', 'stop_sequence', 'pause_turn', 'refusal', 'max_tokens', 'tool_use'].includes(stopReason)
+    ? stopReason : undefined;
   const usagePayload = extractUsagePayload(payload);
 
   return {
     ...normalizeUpstreamFinalResponse(payload, modelName, fallbackText),
     ...(nativeContent ? { nativeContent } : {}),
+    ...(nativeStopReason ? { nativeStopReason } : {}),
     ...(stopSequence !== null ? { stopSequence } : {}),
     ...(usagePayload ? { usagePayload } : {}),
   };
@@ -259,7 +222,7 @@ export function buildNormalizedFinalToAnthropicMessagesBody(
     role: 'assistant',
     model: normalized.model,
     content: buildAnthropicContent(normalized),
-    stop_reason: toClaudeStopReason(normalized.finishReason),
+    stop_reason: anthropicNormalized.nativeStopReason ?? toClaudeStopReason(normalized.finishReason),
     stop_sequence: anthropicNormalized.stopSequence ?? null,
     usage: mergeUsagePayload(usage, anthropicNormalized),
   };

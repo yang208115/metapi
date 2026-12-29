@@ -40,6 +40,8 @@ export type OpenAiChatRequestEnvelope = ProtocolRequestEnvelope<
 >;
 
 export type OpenAiChatToolCall = {
+  index?: number;
+  source?: Record<string, unknown>;
   id: string;
   name: string;
   arguments: string;
@@ -47,8 +49,10 @@ export type OpenAiChatToolCall = {
 
 export type OpenAiChatChoice = {
   index: number;
+  source?: Record<string, unknown>;
   role?: 'assistant';
   content: string;
+  refusal?: string;
   reasoningContent: string;
   toolCalls: OpenAiChatToolCall[];
   finishReason: string;
@@ -57,6 +61,7 @@ export type OpenAiChatChoice = {
 };
 
 export type OpenAiChatNormalizedFinalResponse = NormalizedFinalResponse & {
+  chatPayload?: Record<string, unknown>;
   choices?: OpenAiChatChoice[];
   annotations?: Array<Record<string, unknown>>;
   citations?: string[];
@@ -66,21 +71,20 @@ export type OpenAiChatNormalizedFinalResponse = NormalizedFinalResponse & {
 
 export type OpenAiChatChoiceDelta = {
   index: number;
+  source?: Record<string, unknown>;
+  flushBeforeFinish?: boolean;
   role?: 'assistant';
   contentDelta?: string;
+  refusalDelta?: string;
   reasoningDelta?: string;
-  toolCallDeltas?: Array<{
-    index: number;
-    id?: string;
-    name?: string;
-    argumentsDelta?: string;
-  }>;
+  toolCallDeltas?: NormalizedStreamEvent['toolCallDeltas'];
   finishReason?: string | null;
   annotations?: Array<Record<string, unknown>>;
   citations?: string[];
 };
 
 export type OpenAiChatNormalizedStreamEvent = NormalizedStreamEvent & {
+  chatPayload?: Record<string, unknown>;
   choiceIndex?: number;
   choiceEvents?: OpenAiChatChoiceDelta[];
   annotations?: Array<Record<string, unknown>>;

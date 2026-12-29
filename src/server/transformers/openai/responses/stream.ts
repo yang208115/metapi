@@ -1,11 +1,9 @@
-export type {
-  OpenAiResponsesStreamEvent,
-  ResponsesStreamState,
-} from './streamBridge.js';
+export type { OpenAiResponsesStreamEvent } from './streamBridge.js';
+export { openAiResponsesStream } from './streamBridge.js';
+export type { OpenAiResponsesAggregateState as ResponsesStreamState } from './aggregator.js';
 export {
   completeResponsesStream,
-  createResponsesStreamState,
+  createOpenAiResponsesAggregateState as createResponsesStreamState,
   failResponsesStream,
-  openAiResponsesStream,
   serializeConvertedResponsesEvents,
-} from './streamBridge.js';
+} from './aggregator.js';

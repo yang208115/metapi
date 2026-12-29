@@ -1,4 +1,5 @@
 ﻿import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { getRequestClientIp } from '../../middleware/clientIp.js';
 import { fetch } from 'undici';
 import { config } from '../../config.js';
 import { tokenRouter } from '../../services/tokenRouter.js';
@@ -38,7 +39,7 @@ export async function embeddingsProxyRoute(app: FastifyInstance) {
     const downstreamPolicy = getDownstreamRoutingPolicy(request);
     const forcedChannelId = getTesterForcedChannelId({
       headers: request.headers as Record<string, unknown>,
-      clientIp: request.ip,
+      clientIp: getRequestClientIp(request),
     });
     const downstreamApiKeyId = getProxyAuthContext(request)?.keyId ?? null;
     const downstreamPath = '/v1/embeddings';

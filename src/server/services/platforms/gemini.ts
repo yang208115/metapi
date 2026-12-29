@@ -1,3 +1,4 @@
+import { resolveGeminiModelsUrl } from '../../transformers/gemini/generate-content/urlResolver.js';
 import { StandardApiProviderAdapterBase, normalizePlatformBaseUrl } from './standardApiProvider.js';
 
 function stripModelPrefix(name: string): string {
@@ -23,18 +24,6 @@ function resolveGeminiOpenAiModelsUrl(baseUrl: string): string {
   const normalized = normalizePlatformBaseUrl(baseUrl);
   if (/\/models$/i.test(normalized)) return normalized;
   return `${normalized}/models`;
-}
-
-function resolveGeminiNativeModelsUrl(baseUrl: string, apiToken: string): string {
-  const normalized = normalizePlatformBaseUrl(baseUrl);
-  const withVersion = /\/v\d+(?:beta)?(?:\/|$)/i.test(normalized)
-    ? normalized
-    : `${normalized}/v1beta`;
-  const listBase = /\/models$/i.test(withVersion)
-    ? withVersion
-    : `${withVersion}/models`;
-  const separator = listBase.includes('?') ? '&' : '?';
-  return `${listBase}${separator}key=${encodeURIComponent(apiToken)}`;
 }
 
 export class GeminiAdapter extends StandardApiProviderAdapterBase {
@@ -68,7 +57,10 @@ export class GeminiAdapter extends StandardApiProviderAdapterBase {
     }
 
     try {
-      const res = await this.fetchJson<any>(resolveGeminiNativeModelsUrl(normalizedBase, apiToken));
+      const res = await this.fetchJson<any>(resolveGeminiModelsUrl(normalizedBase, 'v1beta'), {
+        headers: { 'x-goog-api-key': apiToken },
+        redirect: 'error',
+      });
       const nativeModels = (res?.models || [])
         .map((m: any) => String(m?.name || '').trim())
         .filter(Boolean);

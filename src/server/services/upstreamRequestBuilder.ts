@@ -62,6 +62,7 @@ const BLOCKED_PASSTHROUGH_HEADERS = new Set([
   'host',
   'content-type',
   'content-length',
+  'content-encoding',
   'accept-encoding',
   'cookie',
   'authorization',
@@ -469,10 +470,6 @@ export function buildUpstreamEndpointRequest(input: {
       .join('/');
     const params = new URLSearchParams();
     if (stream) params.set('alt', 'sse');
-    // Gemini's native API-key authentication is query based. The compatibility
-    // path normally uses an OpenAI-style bearer header, but this fallback is
-    // dispatched to /v1beta/models and must carry the key explicitly.
-    params.set('key', input.tokenValue);
     const suffix = params.toString();
     return `${stream
       ? `/v1beta/models/${encodedModel}:streamGenerateContent`
@@ -620,9 +617,10 @@ export function buildUpstreamEndpointRequest(input: {
     const configuredGeminiRequest = applyConfiguredPayloadRules(geminiRequest);
     const action = input.stream ? 'streamGenerateContent' : 'generateContent';
     const nativeHeaders = { ...ensureStreamAcceptHeader(commonHeaders, input.stream) };
-    // Do not send the compatibility bearer credential to the native endpoint;
-    // the API key in the query string above is the canonical Gemini auth mode.
-    delete nativeHeaders.Authorization;
+    for (const key of Object.keys(nativeHeaders)) {
+      if (['authorization', 'x-goog-api-key'].includes(key.toLowerCase())) delete nativeHeaders[key];
+    }
+    nativeHeaders['x-goog-api-key'] = input.tokenValue;
     return {
       path: resolveGeminiNativeEndpointPath(input.stream),
       headers: nativeHeaders,

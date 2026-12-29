@@ -1,13 +1,12 @@
 ﻿import { FastifyInstance, type FastifyReply } from 'fastify';
+import { getRequestClientIp } from '../../middleware/clientIp.js';
 import { and, eq, inArray } from 'drizzle-orm';
 import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
 import { db, schema } from '../../db/index.js';
-import { requireInsertedRowId } from '../../db/insertHelpers.js';
+import { saveRoute } from '../../services/routeWriteService.js';
 import * as routeRefreshWorkflow from '../../services/routeRefreshWorkflow.js';
 import {
-  DEFAULT_ROUTE_ROUTING_STRATEGY,
   normalizeRouteRoutingStrategy,
-  type RouteRoutingStrategy,
 } from '../../services/routeRoutingStrategy.js';
 import { invalidateTokenRouterCache, matchesModelPattern, tokenRouter } from '../../services/tokenRouter.js';
 import { appendBackgroundTaskLog, startBackgroundTask } from '../../services/backgroundTaskService.js';
@@ -38,14 +37,11 @@ import {
   parseTokenRouteUpdatePayload,
 } from '../../contracts/tokenRoutePayloads.js';
 import {
-  populateRouteChannelsByModelPattern,
-  rebuildAutomaticRouteChannelsByModelPattern,
   syncPatternRouteChannelsAfterAffectedRouteChanges,
 } from '../../services/patternRouteChannelSyncService.js';
 import {
   createRouteChannel,
   insertRouteChannelsWithAllocatedPriorities,
-  replaceAutomaticRouteChannels,
   RouteChannelNotFoundError,
   updateRouteChannelPriorities,
 } from '../../services/routeChannelService.js';
@@ -179,79 +175,6 @@ async function validateExplicitGroupSourceRoutes(sourceRouteIds: number[], curre
   }
 
   return { ok: true };
-}
-
-async function replaceRouteSourceRouteIds(routeId: number, sourceRouteIds: number[]): Promise<void> {
-  await db.delete(schema.routeGroupSources).where(eq(schema.routeGroupSources.groupRouteId, routeId)).run();
-  if (sourceRouteIds.length === 0) return;
-  await db.insert(schema.routeGroupSources).values(
-    sourceRouteIds.map((sourceRouteId) => ({
-      groupRouteId: routeId,
-      sourceRouteId,
-    })),
-  ).run();
-}
-
-async function syncExplicitGroupSourceRouteStrategies(input: {
-  groupRouteId: number;
-  sourceRouteIds: number[];
-  targetStrategy: RouteRoutingStrategy;
-  previousStrategy?: RouteRoutingStrategy | null;
-}): Promise<number[]> {
-  const normalizedSourceRouteIds = Array.from(new Set(
-    input.sourceRouteIds.filter((routeId): routeId is number => Number.isFinite(routeId) && routeId > 0),
-  ));
-  if (normalizedSourceRouteIds.length === 0) return [];
-
-  const [sourceRoutes, sourceGroupRows] = await Promise.all([
-    db.select().from(schema.tokenRoutes)
-      .where(inArray(schema.tokenRoutes.id, normalizedSourceRouteIds))
-      .all(),
-    db.select({
-      groupRouteId: schema.routeGroupSources.groupRouteId,
-      sourceRouteId: schema.routeGroupSources.sourceRouteId,
-    }).from(schema.routeGroupSources)
-      .where(inArray(schema.routeGroupSources.sourceRouteId, normalizedSourceRouteIds))
-      .all(),
-  ]);
-
-  const otherGroupRefsBySourceRouteId = new Map<number, Set<number>>();
-  for (const row of sourceGroupRows) {
-    if (row.groupRouteId === input.groupRouteId) continue;
-    if (!otherGroupRefsBySourceRouteId.has(row.sourceRouteId)) {
-      otherGroupRefsBySourceRouteId.set(row.sourceRouteId, new Set());
-    }
-    otherGroupRefsBySourceRouteId.get(row.sourceRouteId)!.add(row.groupRouteId);
-  }
-
-  const previousStrategy = input.previousStrategy
-    ? normalizeRouteRoutingStrategy(input.previousStrategy)
-    : null;
-  const updatableRouteIds: number[] = [];
-  for (const route of sourceRoutes) {
-    if (normalizeRouteMode(route.routeMode) === 'explicit_group') continue;
-    if (!isExactModelPattern(route.modelPattern)) continue;
-    if ((otherGroupRefsBySourceRouteId.get(route.id)?.size || 0) > 0) continue;
-
-    const currentStrategy = normalizeRouteRoutingStrategy(route.routingStrategy);
-    const shouldSync = (
-      currentStrategy === DEFAULT_ROUTE_ROUTING_STRATEGY
-      || currentStrategy === input.targetStrategy
-      || (previousStrategy !== null && currentStrategy === previousStrategy)
-    );
-    if (!shouldSync) continue;
-    if (currentStrategy === input.targetStrategy) continue;
-    updatableRouteIds.push(route.id);
-  }
-
-  if (updatableRouteIds.length === 0) return [];
-
-  await db.update(schema.tokenRoutes).set({
-    routingStrategy: input.targetStrategy,
-    updatedAt: new Date().toISOString(),
-  }).where(inArray(schema.tokenRoutes.id, updatableRouteIds)).run();
-
-  return updatableRouteIds;
 }
 
 async function clearDependentExplicitGroupSnapshotsBySourceRouteIds(sourceRouteIds: number[]): Promise<void> {
@@ -629,7 +552,7 @@ export async function tokensRoutes(app: FastifyInstance) {
   // Route summary (no channel details) for first-screen rendering
   app.get('/api/routes/summary', async (request, reply) => {
     try {
-      await routeSummaryReadLimiter.consume(request.ip);
+      await routeSummaryReadLimiter.consume(getRequestClientIp(request));
     } catch (error) {
       sendTokenRouteRateLimit(reply, error);
       return;
@@ -705,7 +628,6 @@ export async function tokensRoutes(app: FastifyInstance) {
       enabled?: boolean;
       manualOverride?: boolean;
     }> = [];
-    const errors: string[] = [];
     for (const item of body.channels) {
       const sourceModel = typeof item.sourceModel === 'string'
         ? item.sourceModel.trim()
@@ -730,14 +652,14 @@ export async function tokensRoutes(app: FastifyInstance) {
       success: true,
       created: result.created,
       skipped: result.skipped,
-      errors: [...errors, ...result.errors],
+      errors: result.errors,
     };
   });
 
   // List all routes
   app.get('/api/routes', async (request, reply) => {
     try {
-      await routeListReadLimiter.consume(request.ip);
+      await routeListReadLimiter.consume(getRequestClientIp(request));
     } catch (error) {
       sendTokenRouteRateLimit(reply, error);
       return;
@@ -921,37 +843,27 @@ export async function tokensRoutes(app: FastifyInstance) {
       return reply.code(400).send({ success: false, message: '模型匹配不能为空' });
     }
 
-    const insertedRoute = await db.insert(schema.tokenRoutes).values({
-      modelPattern,
-      displayName: displayName || body.displayName,
-      displayIcon: body.displayIcon,
-      routeMode,
-      modelMapping: body.modelMapping,
-      routingStrategy: normalizedRoutingStrategy,
-      enabled: body.enabled ?? true,
-    }).run();
-    const routeId = requireInsertedRowId(insertedRoute, '创建路由失败');
-    const route = await getRouteWithSources(routeId);
-    if (!route) {
-      return { success: false, message: '创建路由失败' };
+    const { routeId, synced } = await saveRoute({
+      values: {
+        modelPattern,
+        displayName: displayName || body.displayName,
+        displayIcon: body.displayIcon,
+        routeMode,
+        modelMapping: body.modelMapping,
+        routingStrategy: normalizedRoutingStrategy,
+        enabled: body.enabled ?? true,
+      },
+      group: routeMode === 'explicit_group'
+        ? { sourceRouteIds, targetStrategy: normalizedRoutingStrategy, replaceSources: true }
+        : undefined,
+      populatePattern: routeMode === 'pattern' ? modelPattern : undefined,
+    });
+    if (synced.length > 0) {
+      await clearRouteDecisionSnapshots(synced);
+      await clearDependentExplicitGroupSnapshotsBySourceRouteIds(synced);
     }
-
-    if (routeMode === 'explicit_group') {
-      await replaceRouteSourceRouteIds(route.id, sourceRouteIds);
-      const syncedRouteIds = await syncExplicitGroupSourceRouteStrategies({
-        groupRouteId: route.id,
-        sourceRouteIds,
-        targetStrategy: normalizedRoutingStrategy,
-      });
-      if (syncedRouteIds.length > 0) {
-        await clearRouteDecisionSnapshots(syncedRouteIds);
-        await clearDependentExplicitGroupSnapshotsBySourceRouteIds(syncedRouteIds);
-      }
-    } else {
-      await populateRouteChannelsByModelPattern(route.id, modelPattern);
-      await syncPatternRouteChannelsAfterAffectedRouteChanges({
-        affectedRouteIds: [route.id],
-      });
+    if (routeMode === 'pattern') {
+      await syncPatternRouteChannelsAfterAffectedRouteChanges({ affectedRouteIds: [routeId] });
     }
     invalidateTokenRouterCache();
     return await getRouteWithSources(routeId);
@@ -1013,32 +925,25 @@ export async function tokensRoutes(app: FastifyInstance) {
     if (body.routeMode !== undefined) updates.routeMode = routeMode;
     updates.updatedAt = new Date().toISOString();
 
-    await db.update(schema.tokenRoutes).set(updates).where(eq(schema.tokenRoutes.id, id)).run();
-    if (routeMode === 'explicit_group' && body.sourceRouteIds !== undefined) {
-      await replaceRouteSourceRouteIds(id, nextSourceRouteIds);
-    }
-    const shouldSyncExplicitGroupSources = (
-      routeMode === 'explicit_group'
-      && (body.routingStrategy !== undefined || body.sourceRouteIds !== undefined)
-    );
-    let syncedSourceRouteIds: number[] = [];
-    if (shouldSyncExplicitGroupSources) {
-      syncedSourceRouteIds = await syncExplicitGroupSourceRouteStrategies({
-        groupRouteId: id,
-        sourceRouteIds: nextSourceRouteIds,
-        targetStrategy: nextRoutingStrategy,
-        previousStrategy: previousRoutingStrategy,
-      });
-    }
     const modelPatternChanged = nextModelPattern !== existingRoute.modelPattern;
+    const { synced: syncedSourceRouteIds } = await saveRoute({
+      id,
+      values: updates,
+      group: routeMode === 'explicit_group' && (body.routingStrategy !== undefined || body.sourceRouteIds !== undefined)
+        ? {
+          sourceRouteIds: nextSourceRouteIds,
+          targetStrategy: nextRoutingStrategy,
+          previousStrategy: previousRoutingStrategy,
+          replaceSources: body.sourceRouteIds !== undefined,
+        }
+        : undefined,
+      populatePattern: routeMode === 'pattern' && modelPatternChanged ? nextModelPattern : undefined,
+    });
     const routeBehaviorChanged = modelPatternChanged
       || (routeMode === 'explicit_group' && body.sourceRouteIds !== undefined)
       || body.modelMapping !== undefined
       || body.routingStrategy !== undefined
       || body.enabled !== undefined;
-    if (routeMode === 'pattern' && modelPatternChanged) {
-      await rebuildAutomaticRouteChannelsByModelPattern(id, nextModelPattern);
-    }
     if (routeMode === 'pattern' && (modelPatternChanged || body.enabled !== undefined)) {
       await syncPatternRouteChannelsAfterAffectedRouteChanges({
         affectedRouteIds: [id],

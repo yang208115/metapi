@@ -2,7 +2,7 @@ import { fetch } from 'undici';
 import { resolvePlatformUserId } from './accountExtraConfig.js';
 import {
   buildNewApiCookieCandidates,
-  fetchJsonWithShieldCookieRetry,
+  fetchNewApiJson,
 } from './platforms/newApiShield.js';
 import { withExplicitProxyRequestInit, withSiteRecordProxyRequestInit } from './siteProxy.js';
 
@@ -401,11 +401,10 @@ async function fetchSelfLogPayload(baseUrl: string, token: string, input: ProxyU
       }
     }
 
-    const shouldTryShieldCookie = platform === 'anyrouter' || token.includes('=');
-    if (shouldTryShieldCookie) {
+    const shouldTryCookie = platform === 'anyrouter' || token.includes('=');
+    if (shouldTryCookie) {
       for (const cookie of buildNewApiCookieCandidates(token)) {
-        const result = await fetchJsonWithShieldCookieRetry(url, {
-          method: 'GET',
+        const result = await fetchNewApiJson(url, {
           headers: {
             ...Object.fromEntries(
               Object.entries(headers).filter(([key]) => key.toLowerCase() !== 'authorization'),
@@ -414,7 +413,7 @@ async function fetchSelfLogPayload(baseUrl: string, token: string, input: ProxyU
           },
           signal: controller.signal,
         });
-        if (result.data) return result.data;
+        if (result) return result;
       }
     }
 

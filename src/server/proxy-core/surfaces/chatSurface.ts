@@ -1,4 +1,5 @@
 import { TextDecoder } from 'node:util';
+import { getRequestClientIp } from '../../middleware/clientIp.js';
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import { config } from '../../config.js';
 import { tokenRouter } from '../../services/tokenRouter.js';
@@ -49,7 +50,7 @@ import {
 import { geminiGenerateContentTransformer } from '../../transformers/gemini/generate-content/index.js';
 import { summarizeConversationFileInputsInOpenAiBody } from '../capabilities/conversationFileCapabilities.js';
 import { getObservedResponseMeta } from '../firstByteTimeout.js';
-import { getRuntimeResponseReader, readRuntimeResponseText } from '../executors/types.js';
+import { readRuntimeResponseText } from '../executors/types.js';
 import { detectDownstreamClientContext } from '../downstreamClientContext.js';
 import { getProxyMaxChannelRetries } from '../../services/proxyChannelRetry.js';
 import { shouldAbortSameSiteEndpointFallback } from '../../services/proxyRetryPolicy.js';
@@ -62,6 +63,8 @@ import {
   buildSurfaceStickySessionKey,
   clearSurfaceStickyChannel,
   createSurfaceFailureToolkit,
+  getSurfaceStreamReader,
+  wasStreamCancelled,
   createSurfaceDispatchRequest,
   getSurfaceStickyPreferredChannelId,
   recordSurfaceSuccess,
@@ -110,152 +113,6 @@ function buildOpenAiFinalFromGeminiNativePayload(
   }
   const geminiFinal = geminiGenerateContentTransformer.outbound.serializeAggregateResponse(aggregate);
   return openAiChatTransformer.transformFinalResponse(geminiFinal, modelName, fallbackText);
-}
-
-type GeminiNativeStreamReader = {
-  read(): Promise<{ done: boolean; value?: Uint8Array }>;
-  cancel(reason?: unknown): Promise<unknown>;
-  releaseLock(): void;
-};
-
-/**
- * Adapt Gemini native SSE events to OpenAI chat SSE incrementally. Native
- * Gemini chunks carry provider-specific candidate parts, so they cannot be
- * passed through the generic stream bridge directly; this reader translates
- * each complete event while retaining only the small tool-argument prefix
- * needed to avoid repeating cumulative function-call arguments.
- */
-function createGeminiNativeOpenAiStreamReader(
-  upstreamReader: GeminiNativeStreamReader | null | undefined,
-  modelName: string,
-  onPayload: (payload: unknown) => void,
-  onRawText: (chunk: string) => void,
-): GeminiNativeStreamReader | null {
-  if (!upstreamReader) return null;
-
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  const queued: Uint8Array[] = [];
-  const toolArgumentsByIndex = new Map<number, string>();
-  let buffer = '';
-  let finished = false;
-  let doneEventQueued = false;
-  let stableId = '';
-  let roleSent = false;
-
-  const finishReasonFor = (payload: unknown): string | null => {
-    if (!isRecord(payload)) return null;
-    const candidate = Array.isArray(payload.candidates) && isRecord(payload.candidates[0])
-      ? payload.candidates[0]
-      : null;
-    const rawReason = asTrimmedString(candidate?.finishReason || payload.finishReason).toUpperCase();
-    if (!rawReason) return null;
-    if (rawReason === 'FUNCTION_CALL' || rawReason === 'TOOL_CALLS') return 'tool_calls';
-    if (rawReason === 'MAX_TOKENS' || rawReason === 'LENGTH') return 'length';
-    if (rawReason === 'SAFETY' || rawReason === 'RECITATION') return 'content_filter';
-    return 'stop';
-  };
-
-  const serializePayload = (payload: unknown): string => {
-    onPayload(payload);
-    const normalized = buildOpenAiFinalFromGeminiNativePayload(payload, modelName);
-    if (!stableId) stableId = normalized.id;
-
-    const delta: Record<string, unknown> = {};
-    if (!roleSent) {
-      delta.role = 'assistant';
-      roleSent = true;
-    }
-    if (normalized.content) delta.content = normalized.content;
-    if (normalized.reasoningContent) delta.reasoning_content = normalized.reasoningContent;
-    if (normalized.toolCalls.length > 0) {
-      delta.tool_calls = normalized.toolCalls.map((toolCall, index) => {
-        const previousArguments = toolArgumentsByIndex.get(index) || '';
-        const currentArguments = toolCall.arguments || '';
-        const argumentsDelta = currentArguments.startsWith(previousArguments)
-          ? currentArguments.slice(previousArguments.length)
-          : currentArguments;
-        toolArgumentsByIndex.set(index, currentArguments);
-        return {
-          index,
-          id: toolCall.id,
-          type: 'function',
-          function: {
-            name: toolCall.name,
-            ...(argumentsDelta ? { arguments: argumentsDelta } : {}),
-          },
-        };
-      });
-    }
-    const finishReason = finishReasonFor(payload);
-    if (finishReason) {
-      return `data: ${JSON.stringify({
-        id: stableId,
-        object: 'chat.completion.chunk',
-        created: normalized.created,
-        model: normalized.model,
-        choices: [{ index: 0, delta, finish_reason: finishReason }],
-      })}\n\n`;
-    }
-    if (Object.keys(delta).length <= 0) return '';
-    return `data: ${JSON.stringify({
-      id: stableId,
-      object: 'chat.completion.chunk',
-      created: normalized.created,
-      model: normalized.model,
-      choices: [{ index: 0, delta, finish_reason: null }],
-    })}\n\n`;
-  };
-
-  const queueParsedEvents = (input: string, flush = false) => {
-    buffer += input;
-    const parsed = geminiGenerateContentTransformer.stream.parseSsePayloads(
-      flush ? `${buffer}\n\n` : buffer,
-    );
-    buffer = parsed.rest;
-    for (const payload of parsed.events) {
-      const line = serializePayload(payload);
-      if (line) queued.push(encoder.encode(line));
-    }
-  };
-
-  return {
-    async read() {
-      while (queued.length <= 0 && !finished) {
-        const result = await upstreamReader.read();
-        if (result.done) {
-          const tail = decoder.decode();
-          if (tail) {
-            onRawText(tail);
-            queueParsedEvents(tail, false);
-          }
-          queueParsedEvents('', true);
-          finished = true;
-          break;
-        }
-        if (!result.value) continue;
-        const chunk = decoder.decode(result.value, { stream: true });
-        if (!chunk) continue;
-        onRawText(chunk);
-        queueParsedEvents(chunk, false);
-      }
-      if (queued.length > 0) {
-        return { done: false, value: queued.shift() };
-      }
-      if (finished && !doneEventQueued) {
-        doneEventQueued = true;
-        return { done: false, value: encoder.encode('data: [DONE]\n\n') };
-      }
-      return { done: true };
-    },
-    cancel(reason?: unknown) {
-      finished = true;
-      return upstreamReader.cancel(reason);
-    },
-    releaseLock() {
-      upstreamReader.releaseLock();
-    },
-  };
 }
 
 function finalizeRetryAsUpstreamFailure(status: number, message: string) {
@@ -314,7 +171,7 @@ export async function handleChatSurfaceRequest(
   const downstreamPolicy = getDownstreamRoutingPolicy(request);
   const forcedChannelId = getTesterForcedChannelId({
     headers: request.headers as Record<string, unknown>,
-    clientIp: request.ip,
+    clientIp: getRequestClientIp(request),
   });
   const owner = getProxyResourceOwner(request);
   let resolvedOpenAiBody = upstreamBody;
@@ -403,6 +260,12 @@ export async function handleChatSurfaceRequest(
     });
 
     if (!selected) {
+      const lastFailure = failureToolkit.getLastFailure();
+      if (lastFailure) {
+        await reportProxyAllFailed({ model: requestedModel, reason: 'Upstream HTTP ' + lastFailure.status });
+        await finalizeDebugFailure(lastFailure.status, lastFailure.payload);
+        return reply.code(lastFailure.status).send(lastFailure.payload);
+      }
       const noChannelMessage = buildForcedChannelUnavailableMessage(forcedChannelId);
       await reportProxyAllFailed({
         model: requestedModel,
@@ -781,6 +644,8 @@ export async function handleChatSurfaceRequest(
           downstreamFormat,
           modelName,
           successfulUpstreamPath,
+          expectedChoices: typeof resolvedOpenAiBody.n === 'number' ? resolvedOpenAiBody.n : 1,
+          getStreamUsage: () => upstreamUsagePresent ? parsedUsage : undefined,
           onParsedPayload: (payload) => {
             if (payload && typeof payload === 'object') {
               upstreamUsagePresent = upstreamUsagePresent || hasProxyUsagePayload(payload);
@@ -794,72 +659,6 @@ export async function handleChatSurfaceRequest(
           },
         });
         let rawText = '';
-        if (isGeminiNativeRuntimePath(successfulUpstreamPath)) {
-          const nativeReader = createGeminiNativeOpenAiStreamReader(
-            getRuntimeResponseReader(upstream),
-            modelName,
-            (payload) => {
-              upstreamUsagePresent = upstreamUsagePresent || hasProxyUsagePayload(payload);
-              parsedUsage = mergeProxyUsage(parsedUsage, parseProxyUsage(payload));
-            },
-            (chunk) => {
-              rawText += chunk;
-            },
-          );
-          const streamResult = await streamSession.run(nativeReader, streamResponse);
-          const latency = Date.now() - startTime;
-          if (streamResult.status === 'failed') {
-            clearSurfaceStickyChannel({
-              stickySessionKey,
-              selected,
-            });
-            await failureToolkit.recordStreamFailure({
-              selected,
-              requestedModel,
-              modelName,
-              errorMessage: streamResult.errorMessage,
-              latencyMs: latency,
-              retryCount,
-              promptTokens: parsedUsage.promptTokens,
-              completionTokens: parsedUsage.completionTokens,
-              totalTokens: parsedUsage.totalTokens,
-              upstreamPath: successfulUpstreamPath,
-              runtimeFailureStatus: 502,
-            });
-            await finalizeDebugFailure(502, {
-              error: {
-                message: streamResult.errorMessage,
-                type: 'stream_error',
-              },
-            }, successfulUpstreamPath);
-            if (!streamStarted) {
-              return reply.code(502).send({
-                error: {
-                  message: streamResult.errorMessage,
-                  type: 'upstream_error',
-                },
-              });
-            }
-            return;
-          }
-          await recordStreamSuccess(latency);
-          await finalizeDebugSuccess(
-            200,
-            successfulUpstreamPath,
-            buildSurfaceProxyDebugResponseHeaders(upstream),
-            debugTrace?.options.captureStreamChunks
-              ? rawText
-              : {
-                stream: true,
-                usage: parsedUsage,
-              },
-          );
-          bindSurfaceStickyChannel({
-            stickySessionKey,
-            selected,
-          });
-          return;
-        }
         if (!upstreamContentType.includes('text/event-stream')) {
           const fallbackText = await readRuntimeResponseText(upstream);
           rawText = fallbackText;
@@ -875,6 +674,7 @@ export async function handleChatSurfaceRequest(
                 selected,
               });
               await failureToolkit.recordStreamFailure({
+                cancelled: wasStreamCancelled(reply.raw),
                 selected,
                 requestedModel,
                 modelName,
@@ -974,6 +774,7 @@ export async function handleChatSurfaceRequest(
               selected,
             });
             await failureToolkit.recordStreamFailure({
+              cancelled: wasStreamCancelled(reply.raw),
               selected,
               requestedModel,
               modelName,
@@ -1020,7 +821,7 @@ export async function handleChatSurfaceRequest(
           });
           return;
         } else {
-          const upstreamReader = getRuntimeResponseReader(upstream);
+          const upstreamReader = getSurfaceStreamReader(upstream, reply.raw);
           const baseReader = String(selected.site.platform || '').trim().toLowerCase() === 'gemini-cli' && upstreamReader
             ? createGeminiCliStreamReader(upstreamReader)
             : upstreamReader;
@@ -1052,6 +853,7 @@ export async function handleChatSurfaceRequest(
               selected,
             });
             await failureToolkit.recordStreamFailure({
+              cancelled: wasStreamCancelled(reply.raw),
               selected,
               requestedModel,
               modelName,
@@ -1211,6 +1013,15 @@ export async function handleChatSurfaceRequest(
         stickySessionKey,
         selected,
       });
+      if (wasStreamCancelled(reply.raw) || reply.raw.headersSent) {
+        const cancelled = wasStreamCancelled(reply.raw);
+        await failureToolkit.recordStreamFailure({
+          selected, requestedModel, modelName, cancelled, errorMessage: err?.message,
+          latencyMs: Date.now() - startTime, retryCount, runtimeFailureStatus: 502,
+        });
+        if (!cancelled && !reply.raw.writableEnded) reply.raw.end();
+        return;
+      }
       const endpointFailureStatus = typeof err?.status === 'number' ? err.status : null;
       if (err?.siteConcurrencyTimeout === true) {
         const failure = getSurfaceRequestFailure(err);
@@ -1369,7 +1180,7 @@ export async function handleClaudeCountTokensSurfaceRequest(
   const downstreamPolicy = getDownstreamRoutingPolicy(request);
   const forcedChannelId = getTesterForcedChannelId({
     headers: request.headers as Record<string, unknown>,
-    clientIp: request.ip,
+    clientIp: getRequestClientIp(request),
   });
   const downstreamApiKeyId = getProxyAuthContext(request)?.keyId ?? null;
   const maxRetries = getProxyMaxChannelRetries();
@@ -1433,6 +1244,12 @@ export async function handleClaudeCountTokensSurfaceRequest(
     });
 
     if (!selected) {
+      const lastFailure = failureToolkit.getLastFailure();
+      if (lastFailure) {
+        await reportProxyAllFailed({ model: requestedModel, reason: 'Upstream HTTP ' + lastFailure.status });
+        await finalizeDebugFailure(lastFailure.status, lastFailure.payload);
+        return reply.code(lastFailure.status).send(lastFailure.payload);
+      }
       const noChannelMessage = buildForcedChannelUnavailableMessage(forcedChannelId);
       await reportProxyAllFailed({
         model: requestedModel,

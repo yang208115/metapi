@@ -1038,106 +1038,111 @@ async function rebuildTokenRoutesFromAvailabilityInternal(options: RebuildTokenR
     addModelCandidate(row.model_availability.modelName, row.accounts.id, row.accounts.siteId);
   }
 
-  const routes = await db.select().from(schema.tokenRoutes).all();
-  const channels = await db.select().from(schema.routeChannels).all();
+  const changes = await db.transaction(async (tx: typeof db) => {
+    const routes = await tx.select().from(schema.tokenRoutes).all();
+    const channels = await tx.select().from(schema.routeChannels).all();
 
-  let createdRoutes = 0;
-  let createdChannels = 0;
-  let removedChannels = 0;
-  let removedRoutes = 0;
-  const affectedExactRouteIds = new Set<number>();
-  const removedExactRouteSnapshots: Array<{
-    modelPattern: string;
-    routeMode: string | null;
-    enabled: boolean;
-  }> = [];
+    let createdRoutes = 0;
+    let createdChannels = 0;
+    let removedChannels = 0;
+    let removedRoutes = 0;
+    const affectedExactRouteIds = new Set<number>();
+    const removedExactRouteSnapshots: Array<{
+      modelPattern: string;
+      routeMode: string | null;
+      enabled: boolean;
+    }> = [];
 
-  for (const [modelName, candidateMap] of modelCandidates.entries()) {
-    let route = routes.find((r) => (r.routeMode || 'pattern') !== 'explicit_group' && r.modelPattern === modelName);
-    if (!route) {
-      const inserted = await db.insert(schema.tokenRoutes).values({
-        modelPattern: modelName,
-        enabled: true,
-      }).run();
-      const insertedId = getInsertedRowId(inserted);
-      route = insertedId != null
-        ? await db.select().from(schema.tokenRoutes).where(eq(schema.tokenRoutes.id, insertedId)).get()
-        : undefined;
-      if (!route) continue;
-      routes.push(route);
-      createdRoutes++;
-      affectedExactRouteIds.add(route.id);
+    for (const [modelName, candidateMap] of modelCandidates.entries()) {
+      let route = routes.find((r) => (r.routeMode || 'pattern') !== 'explicit_group' && r.modelPattern === modelName);
+      if (!route) {
+        const inserted = await tx.insert(schema.tokenRoutes).values({
+          modelPattern: modelName,
+          enabled: true,
+        }).run();
+        const insertedId = getInsertedRowId(inserted);
+        route = insertedId != null
+          ? await tx.select().from(schema.tokenRoutes).where(eq(schema.tokenRoutes.id, insertedId)).get()
+          : undefined;
+        if (!route) throw new Error('创建路由失败');
+        routes.push(route);
+        createdRoutes++;
+        affectedExactRouteIds.add(route.id);
+      }
+
+      const routeChannels = channels.filter((channel) => channel.routeId === route.id);
+      const desiredKeys = new Set(Array.from(candidateMap.keys()));
+
+      for (const [candidateKey, candidate] of candidateMap.entries()) {
+        const exists = routeChannels.some((channel) => buildChannelKey(channel) === candidateKey);
+        if (exists) continue;
+
+        const inserted = await tx.insert(schema.routeChannels).values({
+          routeId: route.id,
+          accountId: candidate.accountId,
+          tokenId: null,
+          oauthRouteUnitId: candidate.oauthRouteUnitId,
+          priority: 0,
+          weight: 10,
+          enabled: true,
+          manualOverride: false,
+        }).run();
+        const insertedId = getInsertedRowId(inserted);
+        if (insertedId == null) throw new Error('创建通道失败');
+        const created = await tx.select().from(schema.routeChannels).where(eq(schema.routeChannels.id, insertedId)).get();
+        if (!created) throw new Error('读取新通道失败');
+        channels.push(created);
+        createdChannels++;
+        affectedExactRouteIds.add(route.id);
+        desiredKeys.add(candidateKey);
+      }
+
+      for (const channel of routeChannels) {
+        const channelKey = buildChannelKey(channel);
+        if (desiredKeys.has(channelKey)) {
+          continue;
+        }
+
+        if (!channel.manualOverride) {
+          await tx.delete(schema.routeChannels).where(eq(schema.routeChannels.id, channel.id)).run();
+          removedChannels++;
+          affectedExactRouteIds.add(route.id);
+        }
+      }
     }
 
-    const routeChannels = channels.filter((channel) => channel.routeId === route.id);
-    const desiredKeys = new Set(Array.from(candidateMap.keys()));
-
-    for (const [candidateKey, candidate] of candidateMap.entries()) {
-      const exists = routeChannels.some((channel) => buildChannelKey(channel) === candidateKey);
-      if (exists) continue;
-
-      const inserted = await db.insert(schema.routeChannels).values({
-        routeId: route.id,
-        accountId: candidate.accountId,
-        tokenId: null,
-        oauthRouteUnitId: candidate.oauthRouteUnitId,
-        priority: 0,
-        weight: 10,
-        enabled: true,
-        manualOverride: false,
-      }).run();
-      const insertedId = getInsertedRowId(inserted);
-      if (insertedId == null) continue;
-      const created = await db.select().from(schema.routeChannels).where(eq(schema.routeChannels.id, insertedId)).get();
-      if (!created) continue;
-      channels.push(created);
-      createdChannels++;
-      affectedExactRouteIds.add(route.id);
-      desiredKeys.add(candidateKey);
-    }
-
-    for (const channel of routeChannels) {
-      const channelKey = buildChannelKey(channel);
-      if (desiredKeys.has(channelKey)) {
+    const latestModelNames = new Set<string>(Array.from(modelCandidates.keys()));
+    for (const route of routes) {
+      if ((route.routeMode || 'pattern') === 'explicit_group') {
+        continue;
+      }
+      const modelPattern = (route.modelPattern || '').trim();
+      if (!modelPattern || !isExactModelPattern(modelPattern) || latestModelNames.has(modelPattern)) {
         continue;
       }
 
-      if (!channel.manualOverride) {
-        await db.delete(schema.routeChannels).where(eq(schema.routeChannels.id, channel.id)).run();
-        removedChannels++;
-        affectedExactRouteIds.add(route.id);
+      const routeChannelCount = channels.filter((channel) => channel.routeId === route.id).length;
+      if (routeChannelCount > 0) {
+        removedChannels += routeChannelCount;
+      }
+
+      const deleted = (await tx.delete(schema.tokenRoutes).where(eq(schema.tokenRoutes.id, route.id)).run()).changes;
+      if (deleted > 0) {
+        removedRoutes += deleted;
+        if ((route.routeMode || 'pattern') !== 'explicit_group') {
+          removedExactRouteSnapshots.push({
+            modelPattern,
+            routeMode: route.routeMode,
+            enabled: !!route.enabled,
+          });
+        }
       }
     }
-  }
 
-  const latestModelNames = new Set<string>(Array.from(modelCandidates.keys()));
-  for (const route of routes) {
-    if ((route.routeMode || 'pattern') === 'explicit_group') {
-      continue;
-    }
-    const modelPattern = (route.modelPattern || '').trim();
-    if (!modelPattern || !isExactModelPattern(modelPattern) || latestModelNames.has(modelPattern)) {
-      continue;
-    }
-
-    const routeChannelCount = channels.filter((channel) => channel.routeId === route.id).length;
-    if (routeChannelCount > 0) {
-      removedChannels += routeChannelCount;
-    }
-
-    const deleted = (await db.delete(schema.tokenRoutes).where(eq(schema.tokenRoutes.id, route.id)).run()).changes;
-    if (deleted > 0) {
-      removedRoutes += deleted;
-      if ((route.routeMode || 'pattern') !== 'explicit_group') {
-        removedExactRouteSnapshots.push({
-          modelPattern,
-          routeMode: route.routeMode,
-          enabled: !!route.enabled,
-        });
-      }
-    }
-  }
-
+    return { createdRoutes, createdChannels, removedChannels, removedRoutes, affectedExactRouteIds, removedExactRouteSnapshots };
+  });
+  const { createdRoutes, removedRoutes, affectedExactRouteIds, removedExactRouteSnapshots } = changes;
+  let { createdChannels, removedChannels } = changes;
   const exactRouteTopologyChanged = createdRoutes > 0 || createdChannels > 0 || removedChannels > 0 || removedRoutes > 0;
   const patternRouteSync = exactRouteTopologyChanged || options.rebuildPatternRoutes
     ? await syncPatternRouteChannelsAfterAffectedRouteChanges({

@@ -1,35 +1,15 @@
+import { truncateNonNegativeInteger } from '../../../shared/numbers.js';
+import { invalidRequest } from '../../canonical/envelope.js';
+import { readMessagesFormat, toChatFormat } from '../../canonical/outputFormat.js';
+import type { ProtocolParseResult } from '../../contracts.js';
+import { asTrimmedString, isRecord } from '../../../shared/values.js';
+import { readRawMessageText } from '../../shared/messageText.js';
 import { parseDownstreamChatRequest, type ParsedDownstreamChatRequest } from '../../shared/normalized.js';
 import { createProtocolRequestEnvelope, type ProtocolRequestEnvelope } from '../../shared/protocolModel.js';
 import { validateAnthropicMessagesBody } from './conversion.js';
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function asTrimmedString(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
-
-function toPositiveInteger(value: unknown): number {
-  const numberValue = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(numberValue) || numberValue <= 0) return 0;
-  return Math.trunc(numberValue);
-}
-
-function invalidRequest(message: string): { statusCode: number; payload: unknown } {
-  return {
-    statusCode: 400,
-    payload: {
-      error: {
-        message,
-        type: 'invalid_request_error',
-      },
-    },
-  };
-}
-
 function validateMaxTokens(body: Record<string, unknown>): { statusCode: number; payload: unknown } | undefined {
-  const maxTokens = toPositiveInteger(body.max_tokens ?? body.maxTokens);
+  const maxTokens = truncateNonNegativeInteger(body.max_tokens ?? body.maxTokens);
   if (maxTokens > 0) return undefined;
   return invalidRequest('max_tokens is required and must be positive');
 }
@@ -63,39 +43,33 @@ function sanitizeAnthropicInboundBody(
   const systemError = validateSystemPrompts(body);
   if (systemError) return { error: systemError };
 
-  const validation = validateAnthropicMessagesBody(body, {
+  return validateAnthropicMessagesBody(body, {
     autoOptimizeCacheControls: false,
   });
-  if (validation.error) {
-    return { error: validation.error };
-  }
-
-  return {
-    sanitizedBody: validation.sanitizedBody ?? body,
-  };
 }
 
 export const anthropicMessagesInbound = {
-  parse(body: unknown): {
-    value?: ProtocolRequestEnvelope<'anthropic/messages', ParsedDownstreamChatRequest>;
-    error?: { statusCode: number; payload: unknown };
-  } {
+  parse(body: unknown): ProtocolParseResult<ProtocolRequestEnvelope<'anthropic/messages', ParsedDownstreamChatRequest>> {
     const rawBody = isRecord(body) ? body : null;
     const inboundValidation = rawBody ? sanitizeAnthropicInboundBody(rawBody) : null;
     if (inboundValidation?.error) {
       return { error: inboundValidation.error };
     }
 
-    const effectiveBody = inboundValidation?.sanitizedBody ?? body;
-    const parsed = parseDownstreamChatRequest(effectiveBody, 'claude');
+    const effectiveBody = inboundValidation?.sanitizedBody;
+    const parsed = parseDownstreamChatRequest(
+      Array.isArray(effectiveBody?.system)
+        ? { ...effectiveBody, system: readRawMessageText(effectiveBody.system).content }
+        : effectiveBody ?? body,
+      'claude',
+    );
     if (parsed.error) {
       return { error: parsed.error };
     }
-    if (!parsed.value) {
-      return { error: invalidRequest('invalid messages request') };
-    }
-
     if (inboundValidation?.sanitizedBody) {
+      const format = readMessagesFormat(inboundValidation.sanitizedBody.output_config);
+      if (format === null) return { error: invalidRequest('Invalid or unsupported output_config.format') };
+      if (format) parsed.value.upstreamBody.response_format = toChatFormat(format);
       parsed.value.claudeOriginalBody = inboundValidation.sanitizedBody;
     }
 

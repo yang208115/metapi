@@ -1,9 +1,7 @@
+import { observeUpstreamDispatch } from '../requestTelemetry.js';
+import { getContentDecoder, getContentEncodings } from '../../shared/contentEncoding.js';
 import {
   brotliDecompressSync,
-  createBrotliDecompress,
-  createGunzip,
-  createInflate,
-  createZstdDecompress,
   gunzipSync,
   inflateSync,
   zstdDecompressSync,
@@ -76,22 +74,15 @@ export async function performFetch(
   const combinedSignal = input.signal && init.signal
     ? AbortSignal.any([input.signal, init.signal as AbortSignal])
     : (input.signal ?? init.signal);
-  return fetch(requestUrl, {
+  return observeUpstreamDispatch(request.path, (signal) => fetch(requestUrl, {
     ...init,
-    signal: combinedSignal,
-  });
+    ...(request.runtime?.executor === 'gemini-native' ? { redirect: 'error' as const } : {}),
+    signal,
+  }), combinedSignal as AbortSignal | undefined);
 }
 
 function hasZstdContentEncoding(contentEncoding: string | null): boolean {
   return getContentEncodings(contentEncoding).some((encoding) => encoding === 'zstd');
-}
-
-function getContentEncodings(contentEncoding: string | null): string[] {
-  if (!contentEncoding) return [];
-  return contentEncoding
-    .split(',')
-    .map((encoding) => encoding.trim().toLowerCase())
-    .filter(Boolean);
 }
 
 function getOutermostContentEncoding(contentEncoding: string | null): string | null {
@@ -145,22 +136,8 @@ function decodeRuntimeResponseStream(
   const encodings = getContentEncodings(contentEncoding).reverse();
 
   for (const encoding of encodings) {
-    if (encoding === 'zstd') {
-      decoded = decoded.pipe(createZstdDecompress()) as Readable;
-      continue;
-    }
-    if (encoding === 'br') {
-      decoded = decoded.pipe(createBrotliDecompress()) as Readable;
-      continue;
-    }
-    if (encoding === 'gzip' || encoding === 'x-gzip') {
-      decoded = decoded.pipe(createGunzip()) as Readable;
-      continue;
-    }
-    if (encoding === 'deflate') {
-      decoded = decoded.pipe(createInflate()) as Readable;
-      continue;
-    }
+    const decoder = getContentDecoder(encoding);
+    if (decoder) decoded = decoded.pipe(decoder()) as Readable;
   }
 
   return decoded;

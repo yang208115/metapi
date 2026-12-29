@@ -1,31 +1,20 @@
+import { invalidRequest } from '../../canonical/envelope.js';
+import { readOpenAiFormat } from '../../canonical/outputFormat.js';
 import { parseDownstreamChatRequest } from '../../shared/normalized.js';
+import type { ProtocolParseResult } from '../../contracts.js';
 import { createProtocolRequestEnvelope } from '../../shared/protocolModel.js';
 import { extractChatRequestMetadata } from './helpers.js';
-import type { OpenAiChatParsedRequest, OpenAiChatRequestEnvelope } from './model.js';
+import type { OpenAiChatRequestEnvelope } from './model.js';
 
 export const openAiChatInbound = {
-  parse(body: unknown): { value?: OpenAiChatRequestEnvelope; error?: { statusCode: number; payload: unknown } } {
-    const parsed = parseDownstreamChatRequest(body, 'openai') as {
-      value?: OpenAiChatParsedRequest;
-      error?: { statusCode: number; payload: unknown };
-    };
+  parse(body: unknown): ProtocolParseResult<OpenAiChatRequestEnvelope> {
+    const parsed = parseDownstreamChatRequest(body, 'openai');
     if (parsed.error) {
       return { error: parsed.error };
     }
-    if (!parsed.value) {
-      return {
-        error: {
-          statusCode: 400,
-          payload: {
-            error: {
-              message: 'invalid chat request',
-              type: 'invalid_request_error',
-            },
-          },
-        },
-      };
+    if (readOpenAiFormat(parsed.value.upstreamBody.response_format, 'chat') === null) {
+      return { error: invalidRequest('Invalid or unsupported response_format') };
     }
-
     const metadata = extractChatRequestMetadata(body);
     return {
       value: createProtocolRequestEnvelope({

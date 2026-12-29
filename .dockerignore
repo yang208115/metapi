@@ -4,6 +4,7 @@ data
 .git
 .env
 *.md
+!THIRD_PARTY_NOTICES.md
 docs
 .github
 *.log

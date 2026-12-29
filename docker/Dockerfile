@@ -39,7 +39,7 @@ RUN apt-get update \
 
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/package.json ./
+COPY --from=builder /app/package.json /app/THIRD_PARTY_NOTICES.md ./
 COPY --from=builder /app/drizzle ./drizzle
 
 RUN mkdir -p /app/data
@@ -49,4 +49,5 @@ EXPOSE 4000
 ENV NODE_ENV=production
 ENV DATA_DIR=/app/data
 
-CMD ["sh", "-c", "node dist/server/db/migrate.js && node dist/server/index.js"]
+# The server bootstraps the selected database, including SQLite migrations.
+CMD ["node", "dist/server/index.js"]

@@ -13,6 +13,7 @@ import {
   type MysqlIndexPrefixRequirementMap,
 } from './schemaArtifactGenerator.js';
 import { installPostgresJsonTextParsers } from './postgresJsonTextParsers.js';
+import { buildMysqlConnectionOptions, buildPostgresConnectionOptions } from './databaseConnectionOptions.js';
 import { introspectLiveSchema } from './schemaIntrospection.js';
 import { resolveGeneratedSchemaContractPath, type SchemaContract } from './schemaContract.js';
 
@@ -210,6 +211,8 @@ function buildCompatibleRuntimeBaseline(
       Object.entries(liveTable.columns)
         .filter(([columnName, liveColumn]) => {
           const currentColumn = currentTable.columns[columnName];
+          // 已存在的计数列必须校验差异，否则 ADD COLUMN 会把重名错误当作已升级。
+          if (currentColumn?.logicalType === 'bigint') return true;
           return currentColumn && serializeColumn(currentColumn) === serializeColumn(liveColumn);
         }),
     );
@@ -321,12 +324,8 @@ async function resolveMySqlIndexPrefixRequirements(
 }
 
 async function createPostgresClient(connectionString: string, ssl: boolean): Promise<RuntimeSchemaClient> {
-  const clientOptions: pg.ClientConfig = { connectionString };
-  if (ssl) {
-    clientOptions.ssl = { rejectUnauthorized: false };
-  }
   installPostgresJsonTextParsers();
-  const client = new pg.Client(clientOptions);
+  const client = new pg.Client(buildPostgresConnectionOptions(connectionString, ssl));
   await client.connect();
 
   return {
@@ -348,11 +347,7 @@ async function createPostgresClient(connectionString: string, ssl: boolean): Pro
 }
 
 async function createMySqlClient(connectionString: string, ssl: boolean): Promise<RuntimeSchemaClient> {
-  const connectionOptions: mysql.ConnectionOptions = { uri: connectionString };
-  if (ssl) {
-    connectionOptions.ssl = { rejectUnauthorized: false };
-  }
-  const connection = await mysql.createConnection(connectionOptions);
+  const connection = await mysql.createConnection(buildMysqlConnectionOptions(connectionString, ssl));
 
   return {
     dialect: 'mysql',

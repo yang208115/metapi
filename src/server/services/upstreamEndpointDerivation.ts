@@ -1,3 +1,4 @@
+import { config } from '../config.js';
 import {
   rankConversationFileEndpoints,
   type ConversationFileInputSummary,
@@ -103,6 +104,10 @@ function preferredEndpointOrder(
   }
 
   if (platform === 'openai') {
+    if (config.proxyPreferSameProtocol && !oauthProvider) {
+      if (downstreamFormat === 'openai') return ['chat', 'responses', 'messages'];
+      if (downstreamFormat === 'claude') return ['messages', 'responses', 'chat'];
+    }
     return ['responses', 'chat', 'messages'];
   }
 

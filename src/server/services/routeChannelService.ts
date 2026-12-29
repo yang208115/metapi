@@ -92,7 +92,6 @@ async function insertCandidatesInTransaction(
     ) + 1;
   let created = 0;
   let skipped = 0;
-  const errors: string[] = [];
 
   for (const candidate of candidates) {
     const sourceModel = candidate.sourceModel.trim();
@@ -111,30 +110,26 @@ async function insertCandidatesInTransaction(
     const priority = hasExplicitPriority
       ? normalizePriority(candidate.priority)
       : nextPriority;
-    try {
-      await tx.insert(schema.routeChannels).values({
-        routeId,
-        accountId: candidate.accountId,
-        tokenId: null,
-        sourceModel: sourceModel || null,
-        priority,
-        weight: candidate.weight ?? 10,
-        enabled: candidate.enabled ?? true,
-        manualOverride: candidate.manualOverride ?? false,
-      }).run();
-      existingPairs.add(pairKey);
-      if (!hasExplicitPriority) {
-        nextPriority += 1;
-      } else {
-        nextPriority = Math.max(nextPriority, priority + 1);
-      }
-      created += 1;
-    } catch (error) {
-      errors.push(error instanceof Error ? error.message : `添加通道失败: accountId=${candidate.accountId}`);
+    await tx.insert(schema.routeChannels).values({
+      routeId,
+      accountId: candidate.accountId,
+      tokenId: null,
+      sourceModel: sourceModel || null,
+      priority,
+      weight: candidate.weight ?? 10,
+      enabled: candidate.enabled ?? true,
+      manualOverride: candidate.manualOverride ?? false,
+    }).run();
+    existingPairs.add(pairKey);
+    if (!hasExplicitPriority) {
+      nextPriority += 1;
+    } else {
+      nextPriority = Math.max(nextPriority, priority + 1);
     }
+    created += 1;
   }
 
-  return { created, skipped, errors };
+  return { created, skipped, errors: [] };
 }
 
 export async function insertRouteChannelsWithAllocatedPriorities(input: {
@@ -196,10 +191,12 @@ export async function createRouteChannel(input: {
     const rows = await tx.select().from(schema.routeChannels)
       .where(eq(schema.routeChannels.routeId, input.routeId))
       .all();
-    return rows
+    const row = rows
       .filter((channel) => channel.accountId === input.accountId
         && (channel.sourceModel || '').trim().toLowerCase() === (input.sourceModel || '').trim().toLowerCase())
       .sort((left, right) => right.id - left.id)[0];
+    if (!row) throw new Error('创建通道失败');
+    return row;
   }) as Promise<typeof schema.routeChannels.$inferSelect | undefined>);
   if (!created) throw new Error('创建通道失败');
   await finishRouteChannelMutation([input.routeId]);

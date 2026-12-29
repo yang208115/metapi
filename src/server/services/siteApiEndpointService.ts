@@ -1,3 +1,4 @@
+import { clientDisconnectSignal } from '../proxy-core/requestTelemetry.js';
 import { asc, eq } from 'drizzle-orm';
 import { Headers, Response } from 'undici';
 import { db, schema } from '../db/index.js';
@@ -405,7 +406,7 @@ export async function runWithSiteApiEndpointPool<T>(
         return attached.result;
       } catch (error) {
         lastError = error;
-        if (!target.endpointId) {
+        if (!target.endpointId || clientDisconnectSignal()?.aborted) {
           throw error;
         }
 

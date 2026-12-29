@@ -1,3 +1,5 @@
+import { parseFiniteNumber } from '../../../shared/numbers.js';
+import { isRecord } from '../../../shared/values.js';
 export type GeminiReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'max';
 
 type GeminiThinkingConfig = {
@@ -59,10 +61,6 @@ function shouldUseThinkingLevel(model: string, effort: GeminiReasoningEffort): b
   return effort === 'none' || effort === 'low' || effort === 'medium' || effort === 'high';
 }
 
-function shouldUseThinkingLevelForBudget(model: string, budget: number): boolean {
-  return isGemini3Model(model) && GEMINI_3_STANDARD_BUDGETS.has(budget);
-}
-
 function reasoningEffortToThinkingBudget(effort: GeminiReasoningEffort): number {
   switch (effort) {
     case 'none':
@@ -96,21 +94,25 @@ export function thinkingBudgetToGeminiThinkingConfig(
 ): GeminiThinkingConfig | null {
   const budget = toFiniteInt(thinkingBudget);
   if (budget === null) return null;
-  if (shouldUseThinkingLevelForBudget(model, budget)) {
+  if (isGemini3Model(model)) {
     const standardEffort = GEMINI_3_STANDARD_BUDGETS.get(budget);
-    return {
-      thinkingLevel: standardEffort ?? thinkingBudgetToReasoningEffort(budget),
-    };
+    if (standardEffort !== undefined) return { thinkingLevel: standardEffort };
   }
   return {
     thinkingBudget: budget,
   };
 }
 
+function nativeThinkingBudget(value: unknown): number | null {
+  // 动态预算在兼容协议中没有对应数值，不能把它映射为关闭思考的 0。
+  const budget = parseFiniteNumber(value);
+  return budget === -1 ? null : toFiniteInt(budget);
+}
+
 export function geminiThinkingConfigToReasoning(
   thinkingConfig: Record<string, unknown> | null | undefined,
 ): { reasoningEffort: GeminiReasoningEffort; reasoningBudget: number } | null {
-  if (!thinkingConfig || typeof thinkingConfig !== 'object') return null;
+  if (!thinkingConfig) return null;
 
   const level = normalizeThinkingLevel(thinkingConfig.thinkingLevel);
   if (level) {
@@ -120,19 +122,13 @@ export function geminiThinkingConfigToReasoning(
     };
   }
 
-  const budget = typeof thinkingConfig.thinkingBudget === 'number' && Number.isFinite(thinkingConfig.thinkingBudget)
-    ? Math.max(0, Math.trunc(thinkingConfig.thinkingBudget))
-    : null;
+  const budget = nativeThinkingBudget(thinkingConfig.thinkingBudget);
   if (budget === null) return null;
 
   return {
     reasoningEffort: thinkingBudgetToReasoningEffort(budget),
     reasoningBudget: budget,
   };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function toFiniteInt(value: unknown): number | null {
@@ -157,12 +153,12 @@ export function resolveGeminiThinkingConfigFromRequest(
 ): GeminiThinkingConfig | null {
   const generationConfig = isRecord(body.generationConfig) ? body.generationConfig : null;
   const nativeThinkingConfig = isRecord(generationConfig?.thinkingConfig)
-    ? generationConfig!.thinkingConfig as Record<string, unknown>
+    ? generationConfig.thinkingConfig
     : null;
 
   if (nativeThinkingConfig) {
     const nativeLevel = normalizeThinkingLevel(nativeThinkingConfig.thinkingLevel);
-    const nativeBudget = toFiniteInt(nativeThinkingConfig.thinkingBudget);
+    const nativeBudget = nativeThinkingBudget(nativeThinkingConfig.thinkingBudget);
     if (nativeLevel) {
       return { thinkingLevel: nativeLevel };
     }
@@ -202,7 +198,7 @@ export function extractReasoningMetadataFromGeminiRequest(
 
   const generationConfig = isRecord(body.generationConfig) ? body.generationConfig : null;
   const thinkingConfig = isRecord(generationConfig?.thinkingConfig)
-    ? generationConfig!.thinkingConfig as Record<string, unknown>
+    ? generationConfig.thinkingConfig
     : null;
   if (thinkingConfig) {
     return geminiThinkingConfigToReasoning(thinkingConfig);
@@ -212,5 +208,5 @@ export function extractReasoningMetadataFromGeminiRequest(
     typeof body.model === 'string' ? body.model : '',
     body,
   );
-  return geminiThinkingConfigToReasoning(synthesizedThinkingConfig ?? null);
+  return geminiThinkingConfigToReasoning(synthesizedThinkingConfig);
 }

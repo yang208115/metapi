@@ -1,6 +1,6 @@
 import { and, eq, inArray } from 'drizzle-orm';
 import { db, schema } from '../db/index.js';
-import { clearRouteDecisionSnapshot, clearRouteDecisionSnapshots } from './routeDecisionSnapshotStore.js';
+import { clearRouteDecisionSnapshots } from './routeDecisionSnapshotStore.js';
 import { invalidateTokenRouterCache, matchesModelPattern, normalizeModelAlias } from './tokenRouter.js';
 import { normalizeTokenRouteMode } from '../../shared/tokenRouteContract.js';
 import { isExactTokenRouteModelPattern } from '../../shared/tokenRoutePatterns.js';
@@ -286,42 +286,33 @@ export async function populateRouteChannelsByModelPattern(
   options: RebuildPatternRouteOptions = {},
   database: DbExecutor = db,
 ): Promise<number> {
-  return withPatternRouteMutation(() => populateRouteChannelsByModelPatternInternal(
-    routeId,
-    modelPattern,
-    options,
-    database,
-  ));
+  if (database !== db) return populateRouteChannelsByModelPatternInternal(routeId, modelPattern, options, database);
+  return withPatternRouteMutation(() => db.transaction((tx: typeof db) =>
+    populateRouteChannelsByModelPatternInternal(routeId, modelPattern, options, tx)));
 }
 
 async function rebuildAutomaticRouteChannelsByModelPatternInternal(
   routeId: number,
   modelPattern: string,
-  options: RebuildPatternRouteOptions = {},
+  options: RebuildPatternRouteOptions,
+  tx: typeof db,
 ): Promise<PatternRouteChannelSyncResult> {
-  let removedChannels = 0;
-  let createdChannels = 0;
-  await db.transaction(async (tx) => {
-    const removableChannels = await tx.select().from(schema.routeChannels)
-      .where(
-        and(
-          eq(schema.routeChannels.routeId, routeId),
-          eq(schema.routeChannels.manualOverride, false),
-        ),
-      )
-      .all();
+  const removableChannels = await tx.select().from(schema.routeChannels)
+    .where(
+      and(
+        eq(schema.routeChannels.routeId, routeId),
+        eq(schema.routeChannels.manualOverride, false),
+      ),
+    )
+    .all();
 
-    for (const channel of removableChannels) {
-      await tx.delete(schema.routeChannels).where(eq(schema.routeChannels.id, channel.id)).run();
-    }
-
-    createdChannels = await populateRouteChannelsByModelPatternInternal(routeId, modelPattern, options, tx);
-    removedChannels = removableChannels.length;
-  });
-  if (removedChannels > 0 || createdChannels > 0) {
-    await clearRouteDecisionSnapshot(routeId);
-    invalidateTokenRouterCache();
+  for (const channel of removableChannels) {
+    await tx.delete(schema.routeChannels).where(eq(schema.routeChannels.id, channel.id)).run();
   }
+
+  const createdChannels = await populateRouteChannelsByModelPatternInternal(routeId, modelPattern, options, tx);
+  const removedChannels = removableChannels.length;
+  if (removedChannels || createdChannels) await clearRouteDecisionSnapshots([routeId], tx);
 
   return {
     rebuiltRoutes: 1,
@@ -335,21 +326,20 @@ export async function rebuildAutomaticRouteChannelsByModelPattern(
   routeId: number,
   modelPattern: string,
   options: RebuildPatternRouteOptions = {},
+  database?: typeof db,
 ): Promise<PatternRouteChannelSyncResult> {
-  return withPatternRouteMutation(() => rebuildAutomaticRouteChannelsByModelPatternInternal(
-    routeId,
-    modelPattern,
-    options,
-  ));
+  if (database) return rebuildAutomaticRouteChannelsByModelPatternInternal(routeId, modelPattern, options, database);
+  return commitPatternSync((tx) => rebuildAutomaticRouteChannelsByModelPatternInternal(routeId, modelPattern, options, tx));
 }
 
 async function rebuildAllPatternRouteChannelsInternal(
-  options: RebuildPatternRouteOptions = {},
+  options: RebuildPatternRouteOptions,
+  tx: typeof db,
 ): Promise<PatternRouteChannelSyncResult> {
   const includedModelPatterns = (options.includeModelPatterns || [])
     .map((modelPattern) => modelPattern.trim())
     .filter(Boolean);
-  const patternRoutes = (await db.select().from(schema.tokenRoutes).all())
+  const patternRoutes = (await tx.select().from(schema.tokenRoutes).all())
     .filter((route) => (
       route.enabled
       && isPatternGroupRoute(route)
@@ -365,16 +355,11 @@ async function rebuildAllPatternRouteChannelsInternal(
   };
 
   for (const route of patternRoutes) {
-    const routeResult = await rebuildAutomaticRouteChannelsByModelPatternInternal(route.id, route.modelPattern, options);
+    const routeResult = await rebuildAutomaticRouteChannelsByModelPatternInternal(route.id, route.modelPattern, options, tx);
     result.rebuiltRoutes += 1;
     result.routeIds.push(route.id);
     result.removedChannels += routeResult.removedChannels;
     result.createdChannels += routeResult.createdChannels;
-  }
-
-  if (result.removedChannels > 0 || result.createdChannels > 0) {
-    await clearRouteDecisionSnapshots(result.routeIds);
-    invalidateTokenRouterCache();
   }
 
   return result;
@@ -383,11 +368,12 @@ async function rebuildAllPatternRouteChannelsInternal(
 export async function rebuildAllPatternRouteChannels(
   options: RebuildPatternRouteOptions = {},
 ): Promise<PatternRouteChannelSyncResult> {
-  return withPatternRouteMutation(() => rebuildAllPatternRouteChannelsInternal(options));
+  return commitPatternSync((tx) => rebuildAllPatternRouteChannelsInternal(options, tx));
 }
 
 async function syncPatternRouteChannelsAfterAffectedRouteChangesInternal(
-  input: SyncPatternRouteChannelsAfterAffectedRouteChangesInput = {},
+  input: SyncPatternRouteChannelsAfterAffectedRouteChangesInput,
+  tx: typeof db,
 ): Promise<PatternRouteChannelSyncResult> {
   const affectedRouteIds = normalizeAffectedRouteIds(input.affectedRouteIds);
   const removedRoutes = input.removedRoutes || [];
@@ -401,7 +387,7 @@ async function syncPatternRouteChannelsAfterAffectedRouteChangesInternal(
   let hasAffectedExactSourceRoute = false;
   const affectedExactModelPatterns: string[] = [];
   if (affectedRouteIds.length > 0) {
-    const routes = await db.select({
+    const routes = await tx.select({
       id: schema.tokenRoutes.id,
       modelPattern: schema.tokenRoutes.modelPattern,
       routeMode: schema.tokenRoutes.routeMode,
@@ -419,8 +405,8 @@ async function syncPatternRouteChannelsAfterAffectedRouteChangesInternal(
     return createEmptyPatternRouteChannelSyncResult();
   }
 
-  await clearModelExclusions(affectedExactModelPatterns);
-  await persistModelExclusions(removedExactModelPatterns);
+  await clearModelExclusions(affectedExactModelPatterns, tx);
+  await persistModelExclusions(removedExactModelPatterns, tx);
 
   const rebuildOptions: RebuildPatternRouteOptions = {
     excludeExactModelPatterns: removedExactModelPatterns,
@@ -431,11 +417,17 @@ async function syncPatternRouteChannelsAfterAffectedRouteChangesInternal(
   if (rebuildAllPatternRoutes) {
     delete rebuildOptions.includeModelPatterns;
   }
-  return rebuildAllPatternRouteChannelsInternal(rebuildOptions);
+  return rebuildAllPatternRouteChannelsInternal(rebuildOptions, tx);
 }
 
 export async function syncPatternRouteChannelsAfterAffectedRouteChanges(
   input: SyncPatternRouteChannelsAfterAffectedRouteChangesInput = {},
 ): Promise<PatternRouteChannelSyncResult> {
-  return withPatternRouteMutation(() => syncPatternRouteChannelsAfterAffectedRouteChangesInternal(input));
+  return commitPatternSync((tx) => syncPatternRouteChannelsAfterAffectedRouteChangesInternal(input, tx));
+}
+
+async function commitPatternSync(operation: (tx: typeof db) => Promise<PatternRouteChannelSyncResult>) {
+  const result: PatternRouteChannelSyncResult = await withPatternRouteMutation(() => db.transaction(operation));
+  if (result.removedChannels || result.createdChannels) invalidateTokenRouterCache();
+  return result;
 }

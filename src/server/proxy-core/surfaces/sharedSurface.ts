@@ -1,3 +1,4 @@
+import { clientDisconnectSignal } from '../requestTelemetry.js';
 import { formatUtcSqlDateTime } from '../../services/localTimeService.js';
 import { resolveChannelProxyUrl, withSiteRecordProxyRequestInit } from '../../services/siteProxy.js';
 import type { SiteProxyConfigLike } from '../../services/siteProxy.js';
@@ -18,8 +19,31 @@ import { recordOauthQuotaHeadersSnapshot, recordOauthQuotaResetHint } from '../.
 import { refreshOauthAccessTokenSingleflight } from '../../services/oauth/refreshSingleflight.js';
 import { proxyChannelCoordinator } from '../../services/proxyChannelCoordinator.js';
 import { runWithSiteApiEndpointPool, SiteApiEndpointRequestError } from '../../services/siteApiEndpointService.js';
-import { readRuntimeResponseText } from '../executors/types.js';
+import type { ServerResponse } from 'node:http';
+import { getRuntimeResponseReader, readRuntimeResponseText, type RuntimeResponse } from '../executors/types.js';
 import { selectProxyChannelForAttempt } from '../channelSelection.js';
+
+const cancelledStreams = new WeakSet<ServerResponse>();
+
+export function wasStreamCancelled(response: ServerResponse) {
+  return cancelledStreams.has(response) || clientDisconnectSignal()?.aborted === true;
+}
+
+export function getSurfaceStreamReader(upstream: RuntimeResponse, response: ServerResponse) {
+  const reader = getRuntimeResponseReader(upstream);
+  if (!reader) return;
+  // 正常结束后仍可能需要采集用量尾帧。只有客户端提前离开才取消读取。
+  const onClose = () => {
+    if (response.writableEnded) return;
+    cancelledStreams.add(response);
+    void reader.cancel().catch(() => undefined);
+  };
+  if (response.destroyed) onClose();
+  else response.once('close', onClose);
+  const detach = () => response.off('close', onClose);
+  void reader.closed.then(detach, detach);
+  return reader;
+}
 
 type SelectedChannel = Awaited<ReturnType<typeof tokenRouter.selectChannel>>;
 type SurfaceWarningScope = 'chat' | 'responses' | 'rerank';
@@ -572,9 +596,12 @@ export function createSurfaceFailureToolkit(input: {
     });
   };
 
-  const maybeRetry = (retryCount: number) => retryCount < input.maxRetries
-    ? { action: 'retry' as const }
-    : null;
+  let lastFailure: { status: number; payload: { error: { message: string; type: 'upstream_error' } } } | undefined;
+  const maybeRetry = (retryCount: number, status: number, message: string) => {
+    if (retryCount >= input.maxRetries) return null;
+    lastFailure = { status, payload: { error: { message, type: 'upstream_error' } } };
+    return { action: 'retry' as const };
+  };
 
   const runBestEffort = (label: string, fn: () => Promise<unknown>) => {
     void Promise.resolve()
@@ -586,6 +613,7 @@ export function createSurfaceFailureToolkit(input: {
 
   return {
     log,
+    getLastFailure: () => lastFailure,
     async handleUpstreamFailure(args: {
       selected: SurfaceSelectedChannel;
       requestedModel: string;
@@ -630,8 +658,8 @@ export function createSurfaceFailureToolkit(input: {
         }));
       }
 
-      if (shouldRetryProxyRequest(args.status, args.errText)) {
-        const retry = maybeRetry(args.retryCount);
+      if (shouldRetryProxyRequest(args.status, rawErrText)) {
+        const retry = maybeRetry(args.retryCount, args.status, args.errText);
         if (retry) return retry;
       }
 
@@ -688,7 +716,7 @@ export function createSurfaceFailureToolkit(input: {
       });
 
       if (shouldRetryProxyRequest(args.failure.status, args.failure.reason)) {
-        const retry = maybeRetry(args.retryCount);
+        const retry = maybeRetry(args.retryCount, args.failure.status, args.failure.reason);
         if (retry) return retry;
       }
 
@@ -735,7 +763,7 @@ export function createSurfaceFailureToolkit(input: {
         retryCount: args.retryCount,
       });
 
-      const retry = maybeRetry(args.retryCount);
+      const retry = maybeRetry(args.retryCount, 502, args.errorMessage || 'network failure');
       if (retry) return retry;
 
       runBestEffort('report proxy all failed', () => reportProxyAllFailed({
@@ -770,16 +798,12 @@ export function createSurfaceFailureToolkit(input: {
       upstreamPath?: string | null;
       httpStatus?: number;
       runtimeFailureStatus?: number | null;
+      cancelled?: boolean;
     }) {
-      const errorMessage = args.errorMessage || 'stream processing failed';
-      if (typeof args.runtimeFailureStatus === 'number') {
+      const errorMessage = args.cancelled ? 'Client disconnected' : args.errorMessage || 'stream processing failed';
+      if (!args.cancelled) {
         await tokenRouter.recordFailure(args.selected.channel.id, {
-          status: args.runtimeFailureStatus,
-          errorText: errorMessage,
-          modelName: args.modelName,
-        });
-      } else {
-        await tokenRouter.recordFailure(args.selected.channel.id, {
+          ...(typeof args.runtimeFailureStatus === 'number' ? { status: args.runtimeFailureStatus } : {}),
           errorText: errorMessage,
           modelName: args.modelName,
         });
@@ -788,8 +812,8 @@ export function createSurfaceFailureToolkit(input: {
         selected: args.selected,
         modelRequested: args.requestedModel,
         status: 'failed',
-        httpStatus: args.httpStatus ?? 200,
-        isStream: args.isStream ?? null,
+        httpStatus: args.cancelled ? 499 : args.httpStatus ?? 502,
+        isStream: true,
         firstByteLatencyMs: args.firstByteLatencyMs ?? null,
         latencyMs: args.latencyMs,
         errorMessage,

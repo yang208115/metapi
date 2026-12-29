@@ -60,6 +60,9 @@ type ProxyRequestTelemetryContext = {
   estimatedCost: number | null;
   errorClass: string | null;
   isStream: boolean;
+  disconnect: AbortController;
+  upstreamSends: number;
+  lastDispatch?: { protocol: string; result: string; retryReason?: string };
   handlerSettled: boolean;
   handlerStarted: boolean;
   earlyRejected: boolean;
@@ -256,6 +259,45 @@ export async function getProxyRequestTelemetryHealth(): Promise<ProxyRequestTele
   return { observedSince, pendingWrites, failedWrites, lastFailureAt, inFlight, observedSinceSource, notes: [...TELEMETRY_NOTES] };
 }
 
+// 一次通道选择可能包含协议回退或兼容重发。只记录发送时已知的协议与状态，不保存 URL 或正文。
+export function clientDisconnectSignal(): AbortSignal | undefined {
+  return getContext()?.disconnect.signal;
+}
+
+export async function observeUpstreamDispatch<T extends { status: number }>(
+  path: string,
+  send: (signal?: AbortSignal) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const context = getContext();
+  if (!context) return send(signal);
+  const disconnected = context.disconnect.signal;
+  disconnected.throwIfAborted();
+  const endpoint = normalizePath(path);
+  const protocol = /:(?:streamGenerateContent|generateContent|countTokens)$/.test(endpoint) ? 'gemini'
+    : endpoint.endsWith('/chat/completions') ? 'chat'
+    : /\/messages(?:\/count_tokens)?$/.test(endpoint) ? 'messages'
+    : /\/responses(?:\/compact)?$/.test(endpoint) ? 'responses' : 'unknown';
+  const previous = context.lastDispatch;
+  const attempt = {
+    protocol, result: 'network',
+    retryReason: previous ? previous.protocol + '/' + previous.result : undefined,
+  };
+  context.upstreamSends += 1;
+  context.lastDispatch = attempt;
+  const response = await send(signal ? AbortSignal.any([signal, disconnected]) : disconnected);
+  attempt.result = String(response.status);
+  return response;
+}
+
+export function upstreamDispatchMetadata(): string {
+  const context = getContext();
+  const last = context?.lastDispatch;
+  if (!last || !context) return '';
+  const retry = last.retryReason ? '[retry-reason:' + last.retryReason + ']' : '';
+  return '[protocol:' + last.protocol + '][sends:' + context.upstreamSends + ']' + retry;
+}
+
 export function recordProxyLogAttempt(input: ProxyLogAttemptLike): void {
   const context = getContext();
   if (!context) return;
@@ -264,6 +306,7 @@ export function recordProxyLogAttempt(input: ProxyLogAttemptLike): void {
   const statusCode = input.httpStatus ?? null;
   if (status === 'failed' || status === 'retried' || (statusCode !== null && statusCode >= 400)) {
     context.failedAttemptCount += 1;
+    if (context.lastDispatch && statusCode && statusCode >= 400) context.lastDispatch.result = String(statusCode);
   }
   if (input.modelRequested?.trim()) context.modelRequested = input.modelRequested.trim();
   if (input.siteId !== undefined) context.siteId = input.siteId ?? null;
@@ -386,6 +429,7 @@ function attachRawLifecycle(request: FastifyRequest, raw: ServerResponse): void 
   });
   raw.once('close', () => {
     if (raw.writableFinished) return;
+    getContext(request)?.disconnect.abort();
     maybeFinalizeProxyRequest(request, 'close', Number.isFinite(raw.statusCode) ? raw.statusCode : null);
   });
   raw.once('error', (error) => {
@@ -393,6 +437,7 @@ function attachRawLifecycle(request: FastifyRequest, raw: ServerResponse): void 
     maybeFinalizeProxyRequest(request, 'error', Number.isFinite(raw.statusCode) ? raw.statusCode : null);
   });
   request.raw.once('aborted', () => {
+    getContext(request)?.disconnect.abort();
     recordProxyRequestError(request, new Error('request aborted'));
     maybeFinalizeProxyRequest(request, 'close', Number.isFinite(raw.statusCode) ? raw.statusCode : null);
   });
@@ -462,6 +507,8 @@ export function installProxyRequestTelemetry(app: FastifyInstance): void {
       estimatedCost: null,
       errorClass: null,
       isStream: readStreamFromRequest(request),
+      disconnect: new AbortController(),
+      upstreamSends: 0,
       handlerSettled: false,
       handlerStarted: false,
       earlyRejected: false,

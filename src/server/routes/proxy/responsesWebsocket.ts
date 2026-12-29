@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import type { IncomingMessage } from 'node:http';
+import { STATUS_CODES, type IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import { createCodexWebsocketRuntime, CodexWebsocketRuntimeError } from '../../proxy-core/runtime/codexWebsocketRuntime.js';
 import { buildCodexSessionResponseStoreKey } from '../../proxy-core/runtime/codexSessionResponseStore.js';
+import { authorizeProxyRequest } from '../../middleware/auth.js';
 import {
-  authorizeDownstreamToken,
   consumeManagedKeyRequest,
   isModelAllowedByPolicyOrAllowedRoutes,
   type DownstreamTokenAuthSuccess,
@@ -431,6 +431,7 @@ async function forwardResponsesRequestViaHttp(input: {
     method: 'POST',
     url: '/v1/responses',
     headers: injectHeaders,
+    remoteAddress: input.request.socket.remoteAddress,
     payload: input.payload,
   });
 
@@ -517,19 +518,14 @@ function extractWebsocketAuthToken(request: IncomingMessage, url: URL): string {
   return asTrimmedString(url.searchParams.get('key'));
 }
 
-function writeUpgradeHttpError(socket: Duplex, status: number, message: string): void {
-  const statusText = status === 401
-    ? 'Unauthorized'
-    : status === 403
-      ? 'Forbidden'
-      : status === 400
-        ? 'Bad Request'
-        : 'Error';
+function writeUpgradeHttpError(socket: Duplex, status: number, message: string, retryAfterSec?: number): void {
+  const statusText = STATUS_CODES[status] || 'Error';
   const body = JSON.stringify({ error: message });
   socket.end(
     `HTTP/1.1 ${status} ${statusText}\r\n`
     + 'Content-Type: application/json\r\n'
     + `Content-Length: ${Buffer.byteLength(body)}\r\n`
+    + (retryAfterSec ? `Retry-After: ${retryAfterSec}\r\n` : '')
     + 'Connection: close\r\n'
     + '\r\n'
     + body,
@@ -556,7 +552,7 @@ async function handleResponsesWebsocketConnection(
   app: FastifyInstance,
   socket: WebSocket,
   request: IncomingMessage,
-  authContext: ResponsesWebsocketAuthContext,
+  initialAuth: ResponsesWebsocketAuthContext,
 ) {
   const websocketSessionId = headerValueToTrimmedString(request.headers['session-id'])
     || headerValueToTrimmedString(request.headers['session_id'])
@@ -587,6 +583,15 @@ async function handleResponsesWebsocketConnection(
       .catch(() => undefined)
       .then(async () => {
         try {
+          const authContext = await authorizeProxyRequest(request, initialAuth.token);
+          if (!authContext.ok) {
+            writeResponsesWebsocketError(socket, authContext.statusCode, authContext.error);
+            return;
+          }
+          if (authContext.source !== initialAuth.source || authContext.key?.id !== initialAuth.key?.id) {
+            writeResponsesWebsocketError(socket, 401, 'Invalid API key');
+            return;
+          }
           const parsed = parseJsonObject(raw);
           if (!parsed) {
             writeResponsesWebsocketError(socket, 400, 'Invalid websocket JSON payload');
@@ -818,13 +823,10 @@ export function ensureResponsesWebsocketTransport(app: FastifyInstance) {
       const url = new URL(request.url || '/', 'http://localhost');
       if (url.pathname !== '/v1/responses') return;
       const token = extractWebsocketAuthToken(request, url);
-      if (!token) {
-        writeUpgradeHttpError(socket, 401, 'Missing Authorization, x-api-key, x-goog-api-key, or key query parameter');
-        return;
-      }
-      const authResult = await authorizeDownstreamToken(token);
+      const authResult = await authorizeProxyRequest(request, token);
       if (!authResult.ok) {
-        writeUpgradeHttpError(socket, authResult.statusCode, authResult.error);
+        writeUpgradeHttpError(socket, authResult.statusCode, authResult.error,
+          'retryAfterSec' in authResult ? authResult.retryAfterSec : undefined);
         return;
       }
       websocketServer.handleUpgrade(request, socket, head, (client) => {

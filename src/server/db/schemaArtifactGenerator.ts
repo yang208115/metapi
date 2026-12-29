@@ -1,3 +1,4 @@
+import { isUsageCounter } from './schemaMetadata.js';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -57,6 +58,7 @@ function resolveMysqlIndexPrefix(
 }
 
 function mapColumnType(dialect: SqlDialect, columnName: string, column: SchemaContractColumn): string {
+  if (column.logicalType === 'bigint') return dialect === 'sqlite' ? 'INTEGER' : 'BIGINT';
   if (dialect === 'sqlite') {
     switch (column.logicalType) {
       case 'boolean':
@@ -243,6 +245,14 @@ function serializeColumn(column: SchemaContractColumn): string {
   ].join('|');
 }
 
+function allowsUsageCounterWidening(
+  tableName: string, columnName: string, before: SchemaContractColumn, after: SchemaContractColumn,
+): boolean {
+  return isUsageCounter(tableName, columnName) && !before.primaryKey
+    && before.logicalType === 'integer' && after.logicalType === 'bigint'
+    && serializeColumn({ ...before, logicalType: 'bigint' }) === serializeColumn(after);
+}
+
 function serializeIndex(index: SchemaContractIndex): string {
   return [index.table, index.columns.join(','), index.unique ? 'unique' : 'non-unique'].join('|');
 }
@@ -278,7 +288,8 @@ function assertAdditiveSchemaDiff(currentContract: SchemaContract, previousContr
         continue;
       }
 
-      if (serializeColumn(currentColumn) !== serializeColumn(previousColumn)) {
+      if (serializeColumn(currentColumn) !== serializeColumn(previousColumn)
+        && !allowsUsageCounterWidening(tableName, columnName, previousColumn, currentColumn)) {
         violations.push(`changed column ${tableName}.${columnName}`);
       }
     }
@@ -380,11 +391,21 @@ export function generateUpgradeSql(
 
     const previousColumns = previousContract.tables[tableName]?.columns ?? {};
     const currentColumns = currentContract.tables[tableName]?.columns ?? {};
+    const widening: string[] = [];
     for (const [columnName, column] of Object.entries(currentColumns)) {
       if (previousColumns[columnName]) {
+        if (dialect !== 'sqlite' && allowsUsageCounterWidening(tableName, columnName, previousColumns[columnName], column)) {
+          widening.push(dialect === 'mysql'
+            ? `MODIFY COLUMN ${buildColumnDefinition(dialect, columnName, column)}`
+            : `ALTER COLUMN ${quoteIdentifier(dialect, columnName)} TYPE ${mapColumnType(dialect, columnName, column)}`);
+        }
         continue;
       }
       addColumnStatements.push(buildAddColumnStatement(dialect, tableName, columnName, column));
+    }
+    // 一张表只扩容一次，避免为每个指标单独重写大表。
+    if (widening.length) {
+      addColumnStatements.push(`ALTER TABLE ${quoteIdentifier(dialect, tableName)} ${widening.join(', ')}`);
     }
   }
 

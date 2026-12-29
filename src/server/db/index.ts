@@ -1,3 +1,7 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomInt } from 'node:crypto';
+import type { RuntimeSchemaClient } from './runtimeSchemaBootstrap.js';
+import { decodeSqliteIntegers } from './usageInteger.js';
 import Database from 'better-sqlite3';
 import mysql from 'mysql2/promise';
 import pg from 'pg';
@@ -5,6 +9,7 @@ import { drizzle as drizzleSqliteProxy } from 'drizzle-orm/sqlite-proxy';
 import { drizzle as drizzleMysqlProxy } from 'drizzle-orm/mysql-proxy';
 import { drizzle as drizzlePgProxy } from 'drizzle-orm/pg-proxy';
 import * as schema from './schema.js';
+import { buildMysqlConnectionOptions, buildPostgresConnectionOptions, compareMysqlDatabases } from './databaseConnectionOptions.js';
 import {
   installPostgresJsonTextParsers,
   resetPostgresJsonTextParsersInstallStateForTests,
@@ -15,7 +20,7 @@ import { ensureProxyFileSchemaCompatibility } from './proxyFileSchemaCompatibili
 import { executeLegacyCompat, executeLegacyCompatSync } from './legacySchemaCompat.js';
 import { config } from '../config.js';
 import { ensureRuntimeDatabaseReady } from '../runtimeDatabaseBootstrap.js';
-import { mkdirSync } from 'fs';
+import { mkdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'os';
 import { dirname, resolve } from 'path';
 import { threadId } from 'worker_threads';
@@ -60,25 +65,18 @@ function buildMysqlPoolOptions(
   connectionString = config.dbUrl,
   sslEnabled = config.dbSsl,
 ): mysql.PoolOptions {
-  const poolOptions: mysql.PoolOptions = {
-    uri: connectionString,
+  return {
+    ...buildMysqlConnectionOptions(connectionString, sslEnabled),
     jsonStrings: true,
+    supportBigNumbers: true,
   };
-  if (sslEnabled) {
-    poolOptions.ssl = { rejectUnauthorized: false };
-  }
-  return poolOptions;
 }
 
 function buildPostgresPoolOptions(
   connectionString = config.dbUrl,
   sslEnabled = config.dbSsl,
 ): pg.PoolConfig {
-  const poolOptions: pg.PoolConfig = { connectionString };
-  if (sslEnabled) {
-    poolOptions.ssl = { rejectUnauthorized: false };
-  }
-  return poolOptions;
+  return buildPostgresConnectionOptions(connectionString, sslEnabled);
 }
 
 function resolveSqlitePath(): string {
@@ -1101,7 +1099,30 @@ function resetSchemaCapabilityCache() {
   proxyLogStreamTimingColumnsAvailable = null;
 }
 
+// SQLite proxy 共用同一连接。等待事务期间，其他请求不能借用它写入或读到未提交数据。
+const sqliteScope = new AsyncLocalStorage<symbol>();
+let sqliteOwner: symbol | undefined;
+let sqliteIdle: Promise<void> = Promise.resolve();
+
+async function withSqliteTransaction<T>(operation: () => Promise<T>): Promise<T> {
+  while (sqliteOwner) {
+    if (sqliteScope.getStore() === sqliteOwner) throw new Error('Nested SQLite transactions require tx.transaction');
+    await sqliteIdle;
+  }
+  const owner = Symbol();
+  sqliteOwner = owner;
+  let release!: () => void;
+  sqliteIdle = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    return await sqliteScope.run(owner, operation);
+  } finally {
+    sqliteOwner = undefined;
+    release();
+  }
+}
+
 async function sqliteProxyQuery(sqlText: string, params: unknown[], method: SqlMethod) {
+  while (sqliteOwner && sqliteScope.getStore() !== sqliteOwner) await sqliteIdle;
   const sqlite = requireSqliteConnection();
   const statement = sqlite.prepare(sqlText);
   if (method === 'run' || method === 'execute') {
@@ -1114,11 +1135,13 @@ async function sqliteProxyQuery(sqlText: string, params: unknown[], method: SqlM
   }
 
   if (method === 'get') {
-    const row = statement.raw().get(...params) as unknown[] | undefined;
+    const row = statement.safeIntegers().raw().get(...params) as unknown[] | undefined;
+    if (row) decodeSqliteIntegers(row);
     return { rows: row as any };
   }
 
-  const rows = statement.raw().all(...params) as unknown[][];
+  const rows = statement.safeIntegers().raw().all(...params) as unknown[][];
+  for (const row of rows) decodeSqliteIntegers(row);
   return { rows };
 }
 
@@ -1368,7 +1391,9 @@ function initSqliteDb() {
     (sqlText, params, method) => sqliteProxyQuery(sqlText, params, method as SqlMethod),
     { schema },
   ) as any;
-  return wrapDbClient(rawDb);
+  return wrapDbClient(rawDb, (fn) => withSqliteTransaction(
+    () => rawDb.transaction((tx: object) => fn(wrapDbClient(tx))),
+  ));
 }
 
 type AppDb = ReturnType<typeof initSqliteDb>;
@@ -1453,6 +1478,48 @@ export const db: any = new Proxy({}, {
   },
 });
 export { schema };
+
+export function assertDifferentSqliteFile(target: string) {
+  if (runtimeDbDialect !== 'sqlite') return;
+  const active = resolveSqlitePath();
+  if (active === target) throw new Error('不能将当前数据库迁移到自身');
+  if (active === ':memory:' || target === ':memory:') return;
+  const a = statSync(active);
+  const b = statSync(target, { throwIfNoEntry: false });
+  if (b && a.dev === b.dev && a.ino === b.ino) throw new Error('不能将当前数据库迁移到自身');
+}
+
+// 用实际连接确认数据库身份，URL 中的主机别名、用户、TLS 和查询参数不能代表库身份。
+export async function assertDifferentExternalDatabase(target: RuntimeSchemaClient) {
+  if (target.dialect !== runtimeDbDialect || target.dialect === 'sqlite') return;
+  const conflict = new Error('不能将当前数据库迁移到自身');
+  if (target.dialect === 'mysql') {
+    const source = await mysqlPool!.getConnection();
+    try {
+      const identity = await compareMysqlDatabases(
+        async (statement) => (await source.query<mysql.RowDataPacket[]>(statement))[0],
+        async (statement) => (await target.execute(statement) as [mysql.RowDataPacket[], unknown])[0],
+      );
+      if (identity === 'same') throw conflict;
+      if (identity !== 'different') throw new Error('无法确认目标数据库与当前数据库不同');
+    } finally {
+      source.release();
+    }
+    return;
+  }
+
+  // PostgreSQL 事务级 advisory lock 只在同一数据库内互斥，回滚时自动释放。
+  const source = await pgPool!.connect();
+  const key = randomInt(1, 2 ** 47);
+  try {
+    await source.query('BEGIN');
+    await source.query('SELECT pg_advisory_xact_lock($1::bigint)', [key]);
+    const distinct = await target.queryScalar('SELECT pg_try_advisory_xact_lock($1::bigint)::int', [key]);
+    if (distinct !== 1) throw conflict;
+  } finally {
+    try { await source.query('ROLLBACK'); } finally { source.release(); }
+  }
+}
 
 export async function closeDbConnections(): Promise<void> {
   resetSchemaCapabilityCache();

@@ -38,7 +38,7 @@ export async function clearRouteDecisionSnapshot(routeId: number): Promise<void>
   await clearRouteDecisionSnapshots([routeId]);
 }
 
-export async function clearRouteDecisionSnapshots(routeIds: number[]): Promise<void> {
+export async function clearRouteDecisionSnapshots(routeIds: number[], database: typeof db = db): Promise<void> {
   const normalizedRouteIds = Array.from(new Set(
     routeIds
       .map((routeId) => Math.trunc(routeId))
@@ -46,7 +46,7 @@ export async function clearRouteDecisionSnapshots(routeIds: number[]): Promise<v
   ));
   if (normalizedRouteIds.length === 0) return;
 
-  await db.update(schema.tokenRoutes)
+  await database.update(schema.tokenRoutes)
     .set({
       decisionSnapshot: null,
       decisionRefreshedAt: null,

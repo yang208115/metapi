@@ -2,7 +2,7 @@ import type { RequestInit as UndiciRequestInit } from 'undici';
 import { withSiteProxyRequestInit } from './siteProxy.js';
 import {
   buildNewApiCookieCandidates,
-  fetchJsonWithShieldCookieRetry,
+  fetchNewApiJson,
 } from './platforms/newApiShield.js';
 
 const PRICE_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -390,9 +390,9 @@ function buildTokenCandidates(input: EstimateProxyCostInput): string[] {
 
 async function fetchCommonPricing(baseUrl: string, token?: string, sitePlatform?: string): Promise<PricingData | null> {
   const normalizedPlatform = (sitePlatform || '').trim().toLowerCase();
-  const shouldTryShieldCookie = !!token && (normalizedPlatform === 'anyrouter' || token.includes('='));
-  if (shouldTryShieldCookie) {
-    const payload = await fetchJsonViaNewApiShield(`${baseUrl}/api/pricing`, token!);
+  const shouldTryCookie = !!token && (normalizedPlatform === 'anyrouter' || token.includes('='));
+  if (shouldTryCookie) {
+    const payload = await fetchJsonWithNewApiCookie(`${baseUrl}/api/pricing`, token!);
     const data = normalizeCommonPricingPayload(payload);
     if (data) return data;
   }
@@ -826,12 +826,12 @@ export async function estimateProxyCost(input: EstimateProxyCostInput): Promise<
   }
 }
 
-async function fetchJsonViaNewApiShield(url: string, token: string): Promise<unknown> {
+async function fetchJsonWithNewApiCookie(url: string, token: string): Promise<unknown> {
   for (const cookie of buildNewApiCookieCandidates(token)) {
-    const result = await fetchJsonWithShieldCookieRetry(url, {
+    const result = await fetchNewApiJson(url, {
       headers: { Cookie: cookie },
     });
-    if (result.data) return result.data;
+    if (result) return result;
   }
 
   return null;

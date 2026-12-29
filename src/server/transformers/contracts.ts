@@ -11,6 +11,10 @@ import type {
   StreamTransformContext,
 } from './shared/normalized.js';
 
+export type ProtocolParseResult<T> =
+  | { value: T; error?: never }
+  | { value?: never; error: { statusCode: number; payload: unknown } };
+
 export type ProtocolParseContext = {
   cliProfile?: CanonicalCliProfile;
   operation?: CanonicalOperation;

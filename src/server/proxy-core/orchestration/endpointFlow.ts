@@ -1,3 +1,4 @@
+import { isModelUnsupportedErrorMessage, isProtocolEndpointFailureMessage } from './failureVocabulary.js';
 import { randomUUID } from 'node:crypto';
 import { logOperationalEvent, operationalErrorFields } from '../../shared/operationalLog.js';
 import { fetch } from 'undici';
@@ -87,6 +88,31 @@ export function withUpstreamPath(path: string, message: string): string {
   return `[upstream:${path}] ${message}`;
 }
 
+type EndpointFlowFailure = Extract<EndpointFlowResult, { ok: false }>;
+
+// 仅识别路径/端点不存在或未实现类错误；鉴权、限流与模型不存在保持原有语义。
+export function isEndpointNotFoundFailure(status: number, upstreamErrorText?: string | null): boolean {
+  if (status === 401 || status === 403 || status === 429) return false;
+  if (isModelUnsupportedErrorMessage(upstreamErrorText)) return false;
+  if (status === 404 || status === 405 || status === 501) return true;
+  if (status === 400 && isProtocolEndpointFailureMessage(upstreamErrorText)) return true;
+  return false;
+}
+
+export function selectEndpointFlowFailure(
+  previous: EndpointFlowFailure | null,
+  current: EndpointFlowFailure,
+): EndpointFlowFailure {
+  if (
+    previous
+    && !isEndpointNotFoundFailure(previous.status, previous.rawErrText ?? previous.errText)
+    && isEndpointNotFoundFailure(current.status, current.rawErrText ?? current.errText)
+  ) {
+    return previous;
+  }
+  return current;
+}
+
 async function runEndpointFlowHook<T>(
   hook: ((ctx: T) => void | Promise<void>) | undefined,
   ctx: T,
@@ -112,9 +138,7 @@ export async function executeEndpointFlow(input: ExecuteEndpointFlowInput): Prom
     };
   }
 
-  let finalStatus = 0;
-  let finalErrText = 'unknown error';
-  let finalRawErrText: string | undefined;
+  let selectedFailure: EndpointFlowFailure | null = null;
 
   for (let endpointIndex = 0; endpointIndex < endpointCount; endpointIndex += 1) {
     const endpoint = input.endpointCandidates[endpointIndex] as UpstreamEndpoint;
@@ -133,6 +157,7 @@ export async function executeEndpointFlow(input: ExecuteEndpointFlowInput): Prom
           : await fetch(targetUrl, await withSiteProxyRequestInit(targetUrl, {
             method: 'POST',
             headers: request.headers,
+            redirect: request.runtime?.executor === 'gemini-native' ? 'error' : undefined,
             body: JSON.stringify(request.body),
             signal,
           }))
@@ -195,9 +220,9 @@ export async function executeEndpointFlow(input: ExecuteEndpointFlowInput): Prom
         errText,
       };
       await runEndpointFlowHook(input.onAttemptFailure, timeoutContext, 'onAttemptFailure');
-      finalStatus = response.status || 408;
-      finalErrText = errText;
-      finalRawErrText = rawErrText;
+      selectedFailure = selectEndpointFlowFailure(selectedFailure, {
+        ok: false, status: response.status || 408, errText, rawErrText,
+      });
       if (input.disableCrossProtocolFallback) {
         break;
       }
@@ -206,6 +231,13 @@ export async function executeEndpointFlow(input: ExecuteEndpointFlowInput): Prom
     }
 
     if (input.tryRecover) {
+      // 恢复步骤也可能把原始请求替换成另一个端点。
+      const original = {
+        ok: false as const,
+        status: response.status,
+        errText: withUpstreamPath(request.path, summarizeUpstreamError(response.status, rawErrText)),
+        rawErrText,
+      };
       const recovered = await input.tryRecover(baseContext).catch((error: unknown) => {
         logOperationalEvent('error', 'proxy.recovery_failed', { ...attemptContext, ...operationalErrorFields(error) });
         throw error;
@@ -214,6 +246,7 @@ export async function executeEndpointFlow(input: ExecuteEndpointFlowInput): Prom
         || baseContext.request !== request
         || baseContext.response !== response
         || baseContext.rawErrText !== rawErrText;
+      if (baseContext.recoverApplied) selectedFailure = selectEndpointFlowFailure(selectedFailure, original);
       if (recovered?.upstream?.ok) {
         logOperationalEvent('info', 'proxy.recovered', { ...attemptContext, statusCode: recovered.upstream.status });
         const recoveredRequest = recovered.request ?? baseContext.request;
@@ -249,23 +282,12 @@ export async function executeEndpointFlow(input: ExecuteEndpointFlowInput): Prom
       errText,
     }, 'onAttemptFailure');
 
-    if (input.disableCrossProtocolFallback && !isLastEndpoint) {
-      finalStatus = response.status;
-      finalErrText = errText;
-      finalRawErrText = rawErrText;
-      break;
-    }
-    const shouldAbortRemainingEndpoints = !isLastEndpoint && !!input.shouldAbortRemainingEndpoints?.({
-      ...baseContext,
-      errText,
+    selectedFailure = selectEndpointFlowFailure(selectedFailure, {
+      ok: false, status: response.status || 502, errText, rawErrText,
     });
-    if (shouldAbortRemainingEndpoints) {
-      finalStatus = response.status;
-      finalErrText = errText;
-      finalRawErrText = rawErrText;
-      break;
-    }
-    const shouldDowngrade = !isLastEndpoint && !!input.shouldDowngrade?.(baseContext);
+    if (isLastEndpoint || input.disableCrossProtocolFallback) break;
+    if (input.shouldAbortRemainingEndpoints?.({ ...baseContext, errText })) break;
+    const shouldDowngrade = input.shouldDowngrade?.(baseContext);
     if (shouldDowngrade) {
       logOperationalEvent('warn', 'proxy.endpoint_fallback', { ...attemptContext, reason: 'protocol_downgrade', statusCode: response.status });
       await runEndpointFlowHook(input.onDowngrade, {
@@ -275,17 +297,10 @@ export async function executeEndpointFlow(input: ExecuteEndpointFlowInput): Prom
       continue;
     }
 
-    finalStatus = response.status;
-    finalErrText = errText;
-    finalRawErrText = rawErrText;
     break;
   }
 
-  logOperationalEvent('error', 'proxy.endpoints_failed', { flowId, statusCode: finalStatus || 502 });
-  return {
-    ok: false,
-    status: finalStatus || 502,
-    errText: finalErrText || 'unknown error',
-    rawErrText: finalRawErrText,
-  };
+  const failure = selectedFailure ?? { ok: false as const, status: 502, errText: 'Upstream request failed' };
+  logOperationalEvent('error', 'proxy.endpoints_failed', { flowId, statusCode: failure.status });
+  return failure;
 }

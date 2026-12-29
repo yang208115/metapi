@@ -1,4 +1,5 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
+import { getRequestClientIp } from '../../middleware/clientIp.js';
 import { config } from '../../config.js';
 import { getProxyAuthContext } from '../../middleware/auth.js';
 import { parseProxyUsage } from '../../services/proxyUsageParser.js';
@@ -43,7 +44,7 @@ export async function handleRerankSurfaceRequest(
   const downstreamPolicy = getProxyAuthContext(request)?.policy || EMPTY_DOWNSTREAM_ROUTING_POLICY;
   const forcedChannelId = getTesterForcedChannelId({
     headers: request.headers as Record<string, unknown>,
-    clientIp: request.ip,
+    clientIp: getRequestClientIp(request),
   });
   const downstreamApiKeyId = getProxyAuthContext(request)?.keyId ?? null;
   const firstByteTimeoutMs = Math.max(0, Math.trunc((config.proxyFirstByteTimeoutSec || 0) * 1000));

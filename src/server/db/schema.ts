@@ -1,5 +1,13 @@
-import { sqliteTable, text, integer, real, uniqueIndex, index, check } from 'drizzle-orm/sqlite-core';
+import { sqliteTable, text, integer, real, uniqueIndex, index, check, customType } from 'drizzle-orm/sqlite-core';
 import { sql } from 'drizzle-orm';
+import { usageInteger } from './usageInteger.js';
+
+// SQLite 物理类型不变，写入与读回都必须能用 number 无损表示。
+const usageCounter = customType<{ data: number; driverData: number }>({
+  dataType: () => 'integer',
+  toDriver: usageInteger,
+  fromDriver: usageInteger,
+});
 
 export const sites = sqliteTable('sites', {
   id: integer('id').primaryKey({ autoIncrement: true }),
@@ -195,7 +203,7 @@ export const oauthRouteUnitMembers = sqliteTable('oauth_route_unit_members', {
   sortOrder: integer('sort_order').default(0),
   successCount: integer('success_count').default(0),
   failCount: integer('fail_count').default(0),
-  totalLatencyMs: integer('total_latency_ms').default(0),
+  totalLatencyMs: usageCounter('total_latency_ms').default(0),
   totalCost: real('total_cost').default(0),
   lastUsedAt: text('last_used_at'),
   lastSelectedAt: text('last_selected_at'),
@@ -225,7 +233,7 @@ export const routeChannels = sqliteTable('route_channels', {
   manualOverride: integer('manual_override', { mode: 'boolean' }).default(false),
   successCount: integer('success_count').default(0),
   failCount: integer('fail_count').default(0),
-  totalLatencyMs: integer('total_latency_ms').default(0),
+  totalLatencyMs: usageCounter('total_latency_ms').default(0),
   totalCost: real('total_cost').default(0),
   lastUsedAt: text('last_used_at'),
   lastSelectedAt: text('last_selected_at'),
@@ -255,9 +263,9 @@ export const proxyLogs = sqliteTable('proxy_logs', {
   isStream: integer('is_stream', { mode: 'boolean' }),
   firstByteLatencyMs: integer('first_byte_latency_ms'),
   latencyMs: integer('latency_ms'),
-  promptTokens: integer('prompt_tokens'),
-  completionTokens: integer('completion_tokens'),
-  totalTokens: integer('total_tokens'),
+  promptTokens: usageCounter('prompt_tokens'),
+  completionTokens: usageCounter('completion_tokens'),
+  totalTokens: usageCounter('total_tokens'),
   estimatedCost: real('estimated_cost'),
   billingDetails: text('billing_details'),
   clientFamily: text('client_family'),
@@ -293,7 +301,7 @@ export const proxyRequestOutcomes = sqliteTable('proxy_request_outcomes', {
   firstByteLatencyMs: integer('first_byte_latency_ms'),
   attemptCount: integer('attempt_count').notNull(),
   failedAttemptCount: integer('failed_attempt_count').notNull(),
-  totalTokens: integer('total_tokens'),
+  totalTokens: usageCounter('total_tokens'),
   estimatedCost: real('estimated_cost'),
   errorClass: text('error_class'),
   isStream: integer('is_stream', { mode: 'boolean' }).notNull(),
@@ -455,10 +463,10 @@ export const siteDayUsage = sqliteTable('site_day_usage', {
   totalCalls: integer('total_calls').notNull().default(0),
   successCalls: integer('success_calls').notNull().default(0),
   failedCalls: integer('failed_calls').notNull().default(0),
-  totalTokens: integer('total_tokens').notNull().default(0),
+  totalTokens: usageCounter('total_tokens').notNull().default(0),
   totalSummarySpend: real('total_summary_spend').notNull().default(0),
   totalSiteSpend: real('total_site_spend').notNull().default(0),
-  totalLatencyMs: integer('total_latency_ms').notNull().default(0),
+  totalLatencyMs: usageCounter('total_latency_ms').notNull().default(0),
   latencyCount: integer('latency_count').notNull().default(0),
   createdAt: text('created_at').default(sql`(datetime('now'))`),
   updatedAt: text('updated_at').default(sql`(datetime('now'))`),
@@ -479,10 +487,10 @@ export const siteHourUsage = sqliteTable('site_hour_usage', {
   totalCalls: integer('total_calls').notNull().default(0),
   successCalls: integer('success_calls').notNull().default(0),
   failedCalls: integer('failed_calls').notNull().default(0),
-  totalTokens: integer('total_tokens').notNull().default(0),
+  totalTokens: usageCounter('total_tokens').notNull().default(0),
   totalSummarySpend: real('total_summary_spend').notNull().default(0),
   totalSiteSpend: real('total_site_spend').notNull().default(0),
-  totalLatencyMs: integer('total_latency_ms').notNull().default(0),
+  totalLatencyMs: usageCounter('total_latency_ms').notNull().default(0),
   latencyCount: integer('latency_count').notNull().default(0),
   createdAt: text('created_at').default(sql`(datetime('now'))`),
   updatedAt: text('updated_at').default(sql`(datetime('now'))`),
@@ -504,9 +512,9 @@ export const modelDayUsage = sqliteTable('model_day_usage', {
   totalCalls: integer('total_calls').notNull().default(0),
   successCalls: integer('success_calls').notNull().default(0),
   failedCalls: integer('failed_calls').notNull().default(0),
-  totalTokens: integer('total_tokens').notNull().default(0),
+  totalTokens: usageCounter('total_tokens').notNull().default(0),
   totalSpend: real('total_spend').notNull().default(0),
-  totalLatencyMs: integer('total_latency_ms').notNull().default(0),
+  totalLatencyMs: usageCounter('total_latency_ms').notNull().default(0),
   latencyCount: integer('latency_count').notNull().default(0),
   createdAt: text('created_at').default(sql`(datetime('now'))`),
   updatedAt: text('updated_at').default(sql`(datetime('now'))`),

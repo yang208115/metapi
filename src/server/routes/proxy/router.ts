@@ -1,3 +1,5 @@
+import { config } from '../../config.js';
+import { registerProxyRequestDecompression } from '../../proxy-core/requestDecompression.js';
 import { FastifyInstance } from 'fastify';
 import { proxyAuthMiddleware } from '../../middleware/auth.js';
 import { chatProxyRoute, claudeMessagesProxyRoute } from './chat.js';
@@ -19,6 +21,7 @@ export async function proxyRoutes(app: FastifyInstance) {
     await proxyAuthMiddleware(request, reply);
   });
 
+  if (config.proxyRequestDecompression) registerProxyRequestDecompression(app);
   await app.register(chatProxyRoute);
   await app.register(claudeMessagesProxyRoute);
   await app.register(completionsProxyRoute);

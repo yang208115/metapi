@@ -28,7 +28,7 @@ import {
   parseRuntimeSettingsPayload,
 } from '../../contracts/settingsRoutePayloads.js';
 import { getResolvedTimeZone } from '../../services/localTimeService.js';
-import { extractClientIp, findInvalidIpAllowlistEntries, isIpAllowed } from '../../middleware/auth.js';
+import { getRequestClientIp, findInvalidIpAllowlistEntries, isIpAllowed } from '../../middleware/clientIp.js';
 import { invalidateSiteProxyCache, normalizeSiteProxyUrl, withExplicitProxyRequestInit } from '../../services/siteProxy.js';
 import { performFactoryReset } from '../../services/factoryResetService.js';
 import { normalizeLogCleanupRetentionDays } from '../../shared/logCleanupRetentionDays.js';
@@ -732,7 +732,7 @@ function buildRuntimeDatabaseState(saved: RuntimeDatabaseConfig | null) {
 
 export async function settingsRoutes(app: FastifyInstance) {
   await app.get('/api/settings/runtime', async (request) => {
-    const currentAdminIp = extractClientIp(request.ip, request.headers['x-forwarded-for']);
+    const currentAdminIp = getRequestClientIp(request);
     return getRuntimeSettingsResponse(currentAdminIp);
   });
 
@@ -796,7 +796,7 @@ export async function settingsRoutes(app: FastifyInstance) {
 
     const body = parsedBody.data as RuntimeSettingsBody;
     const changedLabels: string[] = [];
-    const currentRequestIp = extractClientIp(request.ip, request.headers['x-forwarded-for']);
+    const currentRequestIp = getRequestClientIp(request);
     let pendingPayloadRules: typeof config.payloadRules | undefined;
 
     const webhookTouched = body.webhookUrl !== undefined || body.webhookEnabled !== undefined;
@@ -1540,9 +1540,11 @@ export async function settingsRoutes(app: FastifyInstance) {
       }
 
       const normalized = normalizeMigrationInput(parsedBody.data);
-      await upsertSetting(DB_TYPE_SETTING_KEY, normalized.dialect);
-      await upsertSetting(DB_URL_SETTING_KEY, normalized.connectionString);
-      await upsertSetting(DB_SSL_SETTING_KEY, normalized.ssl);
+      await db.transaction(async (tx: typeof db) => {
+        await upsertSetting(DB_TYPE_SETTING_KEY, normalized.dialect, tx);
+        await upsertSetting(DB_URL_SETTING_KEY, normalized.connectionString, tx);
+        await upsertSetting(DB_SSL_SETTING_KEY, normalized.ssl, tx);
+      });
 
       const saved: RuntimeDatabaseConfig = {
         dialect: normalized.dialect,

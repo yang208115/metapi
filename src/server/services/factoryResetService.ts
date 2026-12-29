@@ -23,7 +23,7 @@ type PreservedInfrastructureState = {
   dbSsl: boolean;
 };
 
-async function clearAllBusinessData() {
+async function clearAllBusinessData(preserved: PreservedInfrastructureState) {
   await db.transaction(async (tx) => {
     await tx.delete(schema.routeChannels).run();
     await tx.delete(schema.tokenModelAvailability).run();
@@ -38,7 +38,11 @@ async function clearAllBusinessData() {
     await tx.delete(schema.sites).run();
     await tx.delete(schema.downstreamApiKeys).run();
     await tx.delete(schema.events).run();
+    await tx.delete(schema.proxyRequestOutcomes).run();
+    await tx.delete(schema.analyticsProjectionCheckpoints).run();
+    await tx.delete(schema.adminSnapshots).run();
     await tx.delete(schema.settings).run();
+    await restoreInfrastructureSettings(preserved, tx);
   });
 }
 
@@ -53,21 +57,15 @@ function captureInfrastructureState(): PreservedInfrastructureState {
   };
 }
 
-function shouldPreserveExternalRuntime(state: PreservedInfrastructureState): boolean {
-  return state.dbType !== 'sqlite' && !!state.dbUrl.trim();
-}
-
 function resetRuntimeConfigToInitialState(preserved: PreservedInfrastructureState) {
   const baseline = buildConfig(process.env);
   Object.assign(config, baseline);
   config.authToken = preserved.authToken || baseline.authToken || FACTORY_RESET_ADMIN_TOKEN;
   config.proxyToken = preserved.proxyToken || baseline.proxyToken;
   config.systemProxyUrl = preserved.systemProxyUrl || baseline.systemProxyUrl;
-  if (shouldPreserveExternalRuntime(preserved)) {
-    config.dbType = preserved.dbType;
-    config.dbUrl = preserved.dbUrl;
-    config.dbSsl = preserved.dbSsl;
-  }
+  config.dbType = preserved.dbType;
+  config.dbUrl = preserved.dbUrl;
+  config.dbSsl = preserved.dbSsl;
   config.logCleanupConfigured = false;
   config.logCleanupUsageLogsEnabled = config.proxyLogRetentionDays > 0;
   config.logCleanupRetentionDays = Math.max(1, Math.trunc(config.proxyLogRetentionDays || config.logCleanupRetentionDays || 30));
@@ -80,21 +78,14 @@ function resetRuntimeConfigToInitialState(preserved: PreservedInfrastructureStat
   invalidateSiteProxyCache();
 }
 
-async function restoreInfrastructureSettings(preserved: PreservedInfrastructureState): Promise<void> {
-  await upsertSetting('auth_token', preserved.authToken || FACTORY_RESET_ADMIN_TOKEN);
-  await upsertSetting('proxy_token', preserved.proxyToken);
-  await upsertSetting('system_proxy_url', preserved.systemProxyUrl);
+async function restoreInfrastructureSettings(preserved: PreservedInfrastructureState, tx: typeof db): Promise<void> {
+  await upsertSetting('auth_token', preserved.authToken || FACTORY_RESET_ADMIN_TOKEN, tx);
+  await upsertSetting('proxy_token', preserved.proxyToken, tx);
+  await upsertSetting('system_proxy_url', preserved.systemProxyUrl, tx);
 
-  if (shouldPreserveExternalRuntime(preserved)) {
-    await upsertSetting('db_type', preserved.dbType);
-    await upsertSetting('db_url', preserved.dbUrl);
-    await upsertSetting('db_ssl', preserved.dbSsl);
-    return;
-  }
-
-  await upsertSetting('db_type', config.dbType);
-  await upsertSetting('db_url', config.dbUrl);
-  await upsertSetting('db_ssl', config.dbSsl);
+  await upsertSetting('db_type', preserved.dbType, tx);
+  await upsertSetting('db_url', preserved.dbUrl, tx);
+  await upsertSetting('db_ssl', preserved.dbSsl, tx);
 }
 
 async function runDefaultSqliteMigrations() {
@@ -108,13 +99,11 @@ export async function performFactoryReset(deps: FactoryResetDependencies = {}): 
   const ensureDefaultSitesSeededImpl = deps.ensureDefaultSitesSeeded ?? ensureDefaultSitesSeeded;
   const preserved = captureInfrastructureState();
 
-  await clearAllBusinessData();
   resetRuntimeConfigToInitialState(preserved);
   await switchRuntimeDatabaseImpl(config.dbType, config.dbUrl, config.dbSsl);
   if (config.dbType === 'sqlite') {
     await runSqliteMigrationsImpl();
   }
-  await clearAllBusinessData();
-  await restoreInfrastructureSettings(preserved);
+  await clearAllBusinessData(preserved);
   await ensureDefaultSitesSeededImpl();
 }

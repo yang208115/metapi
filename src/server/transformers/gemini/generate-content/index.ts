@@ -1,3 +1,4 @@
+import { asTrimmedString } from '../../../shared/values.js';
 import type { CanonicalRequestEnvelope } from '../../canonical/types.js';
 import type { ProtocolBuildContext, ProtocolParseContext } from '../../contracts.js';
 import {
@@ -10,10 +11,6 @@ export {
   resolveGeminiModelsUrl,
   resolveGeminiNativeBaseUrl,
 } from './urlResolver.js';
-
-function asTrimmedString(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
 
 export function resolveGeminiProxyApiVersion(params: { geminiApiVersion?: unknown } | null | undefined): string {
   return (typeof params?.geminiApiVersion === 'string' ? params.geminiApiVersion.trim() : '') || 'v1beta';
@@ -57,7 +54,11 @@ import { geminiGenerateContentStream } from './streamBridge.js';
 import { createGeminiGenerateContentAggregateState, applyGeminiGenerateContentAggregate } from './aggregator.js';
 import { geminiGenerateContentUsage } from './usage.js';
 import { reasoningEffortToGeminiThinkingConfig, geminiThinkingConfigToReasoning } from './convert.js';
-import { buildOpenAiBodyFromGeminiRequest, serializeNormalizedFinalToGemini } from './compatibility.js';
+import {
+  buildOpenAiBodyFromGeminiRequest,
+  serializeNormalizedFinalToGemini,
+  streamCompatibleGemini,
+} from './compatibility.js';
 import {
   buildCanonicalRequestToGeminiGenerateContentBody,
   parseGeminiGenerateContentRequestToCanonical,
@@ -80,6 +81,7 @@ export const geminiGenerateContentTransformer = {
   compatibility: {
     buildOpenAiBodyFromGeminiRequest,
     serializeNormalizedFinalToGemini,
+    streamCompatibleGemini,
   },
   parseProxyRequestPath: parseGeminiProxyRequestPath,
   resolveProxyApiVersion: resolveGeminiProxyApiVersion,
@@ -102,7 +104,6 @@ export const geminiGenerateContentTransformer = {
 
 export {
   geminiGenerateContentInbound,
-  geminiGenerateContentResponseBridge as geminiGenerateContentOutbound,
   geminiGenerateContentStream,
   createGeminiGenerateContentAggregateState,
   applyGeminiGenerateContentAggregate,

@@ -7,7 +7,7 @@ import {
   hasProxyLogDownstreamApiKeyIdColumn,
   hasProxyLogStreamTimingColumns,
 } from '../db/index.js';
-import { recordProxyLogAttempt } from '../proxy-core/requestTelemetry.js';
+import { recordProxyLogAttempt, upstreamDispatchMetadata } from '../proxy-core/requestTelemetry.js';
 
 export type ProxyLogInsertInput = {
   routeId?: number | null;
@@ -268,6 +268,7 @@ export async function insertProxyLog(input: ProxyLogInsertInput): Promise<void> 
       durationMs: input.latencyMs, retryCount: input.retryCount,
     });
   }
+  const evidence = upstreamDispatchMetadata();
   const baseValues = {
     routeId: input.routeId ?? null,
     channelId: input.channelId ?? null,
@@ -281,7 +282,7 @@ export async function insertProxyLog(input: ProxyLogInsertInput): Promise<void> 
     completionTokens: input.completionTokens ?? null,
     totalTokens: input.totalTokens ?? null,
     estimatedCost: input.estimatedCost ?? 0,
-    errorMessage: input.errorMessage ?? null,
+    errorMessage: evidence ? (evidence + ' ' + (input.errorMessage || '')).trim() : input.errorMessage ?? null,
     retryCount: input.retryCount ?? 0,
     createdAt: input.createdAt ?? null,
   };
